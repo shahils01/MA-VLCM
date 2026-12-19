@@ -21,6 +21,8 @@ from data_utils import (FormationClipDataset, cache_features, collate_clips,
                         episode_path_key)
 from model import ModelConfig, MultimodalValueModel, SmolVLMBackbone
 from train import evaluate_test
+from contract import DEFAULT_BIN_EDGES, OUTCOMES, RewardContract, hazard_nll
+from contract_eval import evaluate_outcome
 
 TASKS = ("formation_control", "goal_to_goal")
 EXPERIMENTS = {
@@ -173,10 +175,35 @@ def collate_joint(rows):
     return batch
 
 
-def selection_score(metrics, task_statistics):
+def selection_score(metrics, task_statistics, head_type="value"):
     if set(metrics["by_task"]) != set(task_statistics):
         raise ValueError("Validation must contain every evaluated task")
+    if head_type == "outcome_time":
+        # Equal task weight; NLL scores the whole outcome-time distribution, timeouts included.
+        return float(np.mean([metrics["by_task"][task]["nll"] for task in task_statistics]))
     return float(np.mean([metrics["by_task"][task]["mse"] / task_statistics[task]["target_std"]**2 for task in task_statistics]))
+
+
+def train_outcome_epoch(model, loader, optimizer, accelerator, progress_weight=0.):
+    model.train()
+    totals = torch.zeros(3, device=accelerator.device)
+    core = accelerator.unwrap_model(model)
+    for batch in loader:
+        with accelerator.accumulate(model):
+            out = model(batch, return_outputs=True)
+            nll = hazard_nll(out["logits"], batch["tau"], batch["event"], core.cfg.time_bin_edges)
+            loss = nll.mean()
+            progress_error = out["progress"] - batch["progress"] if "progress" in out else nll.new_zeros(nll.shape)
+            if progress_weight:
+                loss = loss + progress_weight * progress_error.square().mean()
+            accelerator.backward(loss)
+            if accelerator.sync_gradients:
+                accelerator.clip_grad_norm_(model.parameters(), 1.)
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+        totals += torch.stack((nll.detach().sum(), progress_error.detach().square().sum(), nll.new_tensor(nll.numel())))
+    nll_sum, progress_sum, count = accelerator.reduce(totals, reduction="sum").tolist()
+    return dict(nll=nll_sum/count, progress_mse=progress_sum/count, count=int(count))
 
 
 def train_epoch(model, loader, optimizer, accelerator):
@@ -232,6 +259,15 @@ def parse_args(argv=None):
     p.add_argument("--num-workers", type=int, default=0)
     p.add_argument("--prefetch-factor", type=int, default=2)
     p.add_argument("--value-head-mode", choices=("shared", "task"), default="shared")
+    p.add_argument("--target", choices=("native", "contract"), default="native",
+                   help="native: each task's recorded rewards; contract: the common terminal/time-cost contract")
+    p.add_argument("--head-type", choices=("value", "outcome_time"), default="value",
+                   help="outcome_time: shared competing-risks heads; the contract value is analytic and timeouts are censored")
+    p.add_argument("--progress-loss-weight", type=float, default=.5, help="Auxiliary team-progress head (outcome_time only)")
+    p.add_argument("--success-reward", type=float, default=1.)
+    p.add_argument("--failure-reward", type=float, default=-2.)
+    p.add_argument("--time-cost-per-s", type=float, default=.1)
+    p.add_argument("--shaping-scale", type=float, default=1., help="k in Phi(s) = -k (1 - team progress)")
     p.add_argument("--task-normalization", action="store_true", help="Train normalized outputs using each task's train-only mean/std")
     p.add_argument("--balance-agent-counts", action="store_true", help="Sample team sizes equally within each task")
     p.add_argument("--formation-context", action="store_true", help="Add recorded hold fraction and settled fraction to both ablations")
@@ -278,6 +314,10 @@ def parse_args(argv=None):
     if a.training_tasks and not set(a.training_tasks) <= set(a.evaluation_tasks):
         p.error("Training tasks must belong to the selected experiment")
     a.training_tasks = [task for task in a.evaluation_tasks if task in (a.training_tasks or a.evaluation_tasks)]
+    if a.head_type == "outcome_time" and (a.target != "contract" or a.value_head_mode != "shared" or a.task_normalization):
+        p.error("Outcome-time heads use --target contract, one shared head set and no task normalization")
+    if a.target == "contract" and a.task_normalization:
+        p.error("Contract returns share units across tasks; omit --task-normalization")
     if a.value_head_mode == "task" and not a.task_normalization:
         p.error("Task heads require --task-normalization")
     if a.init_checkpoint and (a.task_normalization or a.formation_context or a.value_head_mode != "shared"):
@@ -325,6 +365,10 @@ def main():
     if (root/"run.json").exists() and not a.resume:
         raise FileExistsError("Choose a new output directory; the initial checkpoint will not be overwritten")
     tasks = a.evaluation_tasks
+    outcome_time = a.head_type == "outcome_time"
+    contract = RewardContract(success_reward=a.success_reward, failure_reward=a.failure_reward,
+                              time_cost_per_s=a.time_cost_per_s, shaping_scale=a.shaping_scale,
+                              gamma=a.gamma, gamma_reference_hz=a.discount_reference_hz or 20.)
     references = []
     counts = {}
     for task, source, expected in ((TASKS[0], a.formation_dataset, a.expected_formation_episodes),
@@ -368,9 +412,13 @@ def main():
             d_model=a.d_model, gnn_layers=a.gnn_layers, temporal_layers=a.temporal_layers,
             attention_heads=a.attention_heads, dropout=a.dropout,
             task_names=tuple(tasks) if a.task_normalization else (),
-            value_head_mode=a.value_head_mode, formation_context=a.formation_context)
+            value_head_mode=a.value_head_mode, formation_context=a.formation_context,
+            head_type=a.head_type, time_bin_edges=DEFAULT_BIN_EDGES if outcome_time else (),
+            num_outcomes=len(OUTCOMES) if outcome_time else 0,
+            progress_head=outcome_time and a.progress_loss_weight > 0,
+            reward_contract=contract.to_dict() if outcome_time else None)
     if a.resume and (cfg.value_head_mode != a.value_head_mode or bool(cfg.task_names) != a.task_normalization
-                     or cfg.formation_context != a.formation_context):
+                     or cfg.formation_context != a.formation_context or cfg.head_type != a.head_type):
         raise ValueError("Resume requires the original head, normalization and context flags")
     a.dataset = a.formation_dataset
     a.additional_datasets = [a.gotogoal_dataset] if "goal_to_goal" in tasks else []
@@ -396,8 +444,10 @@ def main():
                     raise ValueError(f"{path}: recorded {key}={ep[key]}, expected {expected}; recollect rather than relabel timestamps")
             if cfg.formation_context and not ep["has_formation_context"]:
                 raise ValueError(f"Missing recorded formation hold/settling state in {path}")
-            if ep["complete"]:
-                episodes.append(prepare_episode(ep,a.gamma,"control",a.image_hz,a.discount_reference_hz))
+            # Timeouts have no return target but are censored observations for hazard heads.
+            if ep["complete"] or outcome_time:
+                episodes.append(prepare_episode(ep,a.gamma,"control",a.image_hz,a.discount_reference_hz,
+                                                contract=contract,target=a.target))
             else:
                 excluded[task] += 1
     if initial:
@@ -433,6 +483,9 @@ def main():
             # original training baseline; no formation frames affect this fit.
             task_stats[task] = {key:initial["model_state"][key].item() for key in ("target_mean","target_std")}
             continue
+        if a.target == "contract":
+            # One set of contract units: every task uses the pooled training statistics.
+            task_training = [ep for ep in splits["train"] if ep["task_domain"] in a.training_tasks]
         stats = training_statistics(task_training,a.clip_stride,include_terminal=False)
         task_stats[task] = dict(target_mean=stats["target_mean"].item(),target_std=stats["target_std"].item())
     signature = hashlib.sha256(json.dumps(dict(
@@ -441,7 +494,8 @@ def main():
         navigation_condition=a.navigation_condition, gamma=a.gamma,
         image_hz=a.image_hz,clip_stride=a.clip_stride,seed=a.seed,training_tasks=a.training_tasks,
         discount_reference_hz=a.discount_reference_hz,
-        balance_agent_counts=a.balance_agent_counts,
+        balance_agent_counts=a.balance_agent_counts, target=a.target, head_type=a.head_type,
+        reward_contract=contract.to_dict(),
         splits={name:[ep["identity"] for ep in refs] for name,refs in splits.items()}),sort_keys=True).encode()).hexdigest()
     used = {name:refs for name,refs in splits.items() if name!="test" or not a.skip_test}
     feature_dir = cache/"features"
@@ -523,7 +577,13 @@ def main():
         initial_checkpoint=str(Path(a.init_checkpoint).resolve()) if initial else None, task_statistics=task_stats,
         initialization="warm_start" if initial else "pretrained SmolVLM-500M with fresh critic layers",
         selection=selection,
-        return_definition="Full future native control-step rewards, gamma once per control step; incoming/past reward excluded",
+        return_definition=("Common contract: exp(-rho tau) R[outcome] - c (1 - exp(-rho tau))/rho; "
+                           "shaped value V_c - Phi, Phi = -k (1 - team progress); timeouts censored"
+                           if a.target == "contract" else
+                           "Full future native control-step rewards, gamma once per control step; incoming/past reward excluded"),
+        reward_contract=dict(contract.to_dict(), rho_per_s=contract.rho, outcomes=list(OUTCOMES)),
+        target=a.target, head_type=a.head_type,
+        censored_timeout_episodes_by_task=dict(Counter(ep["task_domain"] for ep in episodes if not ep["complete"])),
         control_hz_by_task={task:sorted({ep['control_hz'] for ep in episodes if ep['task_domain']==task}) for task in tasks},
         capture_hz_by_task={task:sorted({ep['capture_hz'] for ep in episodes if ep['task_domain']==task}) for task in tasks},
         control_gamma_by_task={task:sorted({ep['control_gamma'] for ep in episodes if ep['task_domain']==task}) for task in tasks},
@@ -554,11 +614,16 @@ def main():
         accelerator.wait_for_everyone()
         payload=[None]
         with accelerator.autocast():
-            metrics=evaluate_test(accelerator.unwrap_model(model),datasets[name],a.batch_size,
-                accelerator.device,root,label,task_baselines=baselines,
-                accelerator=accelerator,num_workers=a.num_workers)
+            if outcome_time:
+                metrics=evaluate_outcome(accelerator.unwrap_model(model),datasets[name],a.batch_size,
+                    accelerator.device,root,label,accelerator=accelerator,num_workers=a.num_workers)
+            else:
+                metrics=evaluate_test(accelerator.unwrap_model(model),datasets[name],a.batch_size,
+                    accelerator.device,root,label,task_baselines=baselines,
+                    accelerator=accelerator,num_workers=a.num_workers)
         if accelerator.is_main_process:
-            metrics["macro_task_normalized_mse"]=selection_score(metrics,task_stats)
+            # Lower is better: macro task NLL (outcome_time) or macro normalized MSE (value heads).
+            metrics["macro_task_normalized_mse"]=selection_score(metrics,task_stats,a.head_type)
             (root/f"{label}_metrics.json").write_text(json.dumps(metrics,indent=2)+"\n")
             payload[0]=metrics
         return broadcast_object_list(payload)[0]
@@ -575,7 +640,8 @@ def main():
     for epoch in range(start,a.epochs):
         started=time.monotonic()
         generator.manual_seed(a.seed+epoch)
-        train_metrics=train_epoch(model,train_loader,optimizer,accelerator)
+        train_metrics=(train_outcome_epoch(model,train_loader,optimizer,accelerator,a.progress_loss_weight)
+                       if outcome_time else train_epoch(model,train_loader,optimizer,accelerator))
         train_seconds=time.monotonic()-started
         train_metrics.update(seconds=train_seconds, clips_per_second=train_metrics["count"]/train_seconds)
         validation=evaluate("validation","validation")
@@ -588,13 +654,25 @@ def main():
         if accelerator.is_main_process:
             with (root/"metrics.jsonl").open("a") as f:
                 f.write(json.dumps(record)+"\n")
-            accelerator.print(f"Epoch {epoch+1}: validation macro NMSE {score:.5f}; " +
-                "; ".join(f"{task} MAE={validation['by_task'][task]['mae']:.4f}" for task in tasks))
+            if outcome_time:
+                accelerator.print(f"Epoch {epoch+1}: validation macro NLL {score:.5f}; " + "; ".join(
+                    f"{task} value MAE={(validation['by_task'][task]['value'] or {}).get('mae',float('nan')):.4f} "
+                    f"P(success) AUROC={validation['by_task'][task].get('success_auroc')}" for task in tasks))
+            else:
+                accelerator.print(f"Epoch {epoch+1}: validation macro NMSE {score:.5f}; " +
+                    "; ".join(f"{task} MAE={validation['by_task'][task]['mae']:.4f}" for task in tasks))
             if a.wandb:
-                log={"train/normalized_mse":train_metrics["normalized_mse"],"validation/macro_task_normalized_mse":score,
-                     "train/clips_per_second":train_metrics["clips_per_second"],"train/seconds":train_seconds}
-                log.update({f"validation/{task}/{key}":validation["by_task"][task][key]
-                            for task in tasks for key in ("mse","mae","r2")})
+                log={f"train/{key}":value for key,value in train_metrics.items() if key!="count"}
+                log["validation/selection_score"]=score
+                for task in tasks:
+                    result=validation["by_task"][task]
+                    if outcome_time:
+                        flat=dict(nll=result["nll"],success_brier=result.get("success_brier"),
+                                  success_auroc=result.get("success_auroc"),progress_mae=result.get("progress_mae"),
+                                  **{f"value_{k}":v for k,v in (result["value"] or {}).items()})
+                    else:
+                        flat={key:result.get(key) for key in ("mse","mae","r2","success_auroc","contract_return_spearman")}
+                    log.update({f"validation/{task}/{key}":value for key,value in flat.items() if value is not None})
                 accelerator.log(log,step=epoch+1)
             checkpoint=dict(epoch=epoch+1,model_config=asdict(cfg),
                 model_state=accelerator.unwrap_model(model).checkpoint_state(),

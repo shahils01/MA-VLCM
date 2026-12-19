@@ -156,8 +156,10 @@ def evaluate_test(model, dataset, batch_size, device, output_dir, split_name="te
         batch = send_to_device(batch, device, non_blocking=True)
         # Evaluation on the main rank uses the same precision as training.
         predictions = model(batch).float().cpu().tolist()
-        for info, pred, target in zip(metadata, predictions, batch["target"].cpu().tolist()):
-            rows.append(dict(info, predicted_value=pred, target_return=target))
+        extra = {key: batch[key].float().cpu().tolist() for key in ("contract_return", "event") if key in batch}
+        for i, (info, pred, target) in enumerate(zip(metadata, predictions, batch["target"].cpu().tolist())):
+            rows.append(dict(info, predicted_value=pred, target_return=target,
+                             **{key: values[i] for key, values in extra.items()}))
     if accelerator is not None:
         from accelerate.utils import gather_object
         rows = gather_object(rows)
@@ -182,6 +184,10 @@ def evaluate_test(model, dataset, batch_size, device, output_dir, split_name="te
         result = regression_metrics([r["predicted_value"] for r in selected],
                                     [r["target_return"] for r in selected], task_baseline)
         result["episodes"] = len({r["episode"] for r in selected})
+        if "contract_return" in selected[0]:
+            from contract_eval import ranking_metrics
+            # Unit-free, so native-reward and contract critics can be compared.
+            result.update(ranking_metrics(selected, "predicted_value"))
         result["by_num_agents"] = {}
         result["by_outcome"] = {}
         for name, key in (("by_num_agents", "num_agents"), ("by_outcome", "success")):

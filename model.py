@@ -30,6 +30,13 @@ class ModelConfig:
     task_names: tuple = ()
     value_head_mode: str = "shared"  # shared | task
     formation_context: bool = False
+    # value: one scalar per task/shared (legacy). outcome_time: shared competing-risks
+    # hazard heads whose contract value is analytic; no task-specific outputs.
+    head_type: str = "value"
+    time_bin_edges: tuple = ()
+    num_outcomes: int = 0
+    progress_head: bool = False
+    reward_contract: dict = None
 
 
 class SmolVLMBackbone(nn.Module):
@@ -129,7 +136,24 @@ class MultimodalValueModel(nn.Module):
             dropout=cfg.dropout, batch_first=True, norm_first=True,
         )
         self.temporal = nn.TransformerEncoder(layer, cfg.temporal_layers, enable_nested_tensor=False)
-        self.value_head = nn.Sequential(
+        if cfg.head_type not in {"value", "outcome_time"}:
+            raise ValueError("head_type must be value or outcome_time")
+        if cfg.head_type == "outcome_time":
+            from contract import RewardContract
+            if not cfg.time_bin_edges or cfg.num_outcomes < 1 or cfg.reward_contract is None:
+                raise ValueError("Outcome-time heads need time_bin_edges, num_outcomes and reward_contract")
+            if cfg.value_head_mode != "shared":
+                raise ValueError("Outcome-time heads are shared across tasks")
+            self.contract = RewardContract(**cfg.reward_contract)
+            bins, classes = len(cfg.time_bin_edges), cfg.num_outcomes + 1
+            self.outcome_head = nn.Sequential(
+                nn.LayerNorm(cfg.d_model), nn.Linear(cfg.d_model, 2 * cfg.d_model), nn.GELU(),
+                nn.Linear(2 * cfg.d_model, bins * classes), nn.Unflatten(-1, (bins, classes)))
+        if cfg.progress_head and cfg.head_type != "outcome_time":
+            raise ValueError("The auxiliary progress head belongs to the outcome-time critic")
+        if cfg.progress_head:
+            self.progress_head = nn.Sequential(nn.LayerNorm(cfg.d_model), nn.Linear(cfg.d_model, 1))
+        self.value_head = None if cfg.head_type == "outcome_time" else nn.Sequential(
             nn.LayerNorm(cfg.d_model), nn.Linear(cfg.d_model, cfg.d_model),
             # A K-output linear layer is K independent scalar affine heads.
             nn.GELU(), nn.Linear(cfg.d_model, len(cfg.task_names) if cfg.value_head_mode == "task" else 1),
@@ -150,7 +174,7 @@ class MultimodalValueModel(nn.Module):
             return (targets - self.task_target_mean[ids]) / self.task_target_std[ids]
         return (targets - self.target_mean) / self.target_std
 
-    def forward(self, batch, return_normalized=False):
+    def forward(self, batch, return_normalized=False, return_outputs=False):
         features = batch.get("vl_features")
         if features is None:
             b, t = batch["frame_mask"].shape
@@ -166,7 +190,18 @@ class MultimodalValueModel(nn.Module):
             fused = fused + self.context_embedding(batch["formation_context"].float())
         temporal = self.temporal(fused, src_key_padding_mask=~batch["frame_mask"])
         # Every clip contains only observations up to its anchor, which is always the last slot.
-        outputs = self.value_head(temporal[:, -1])
+        last = temporal[:, -1]
+        if self.cfg.head_type == "outcome_time":
+            from contract import hazard_readout
+            logits = self.outcome_head(last)
+            result = dict(logits=logits)
+            if self.cfg.progress_head:
+                result["progress"] = torch.sigmoid(self.progress_head(last).squeeze(-1).float())
+            if return_outputs:
+                return result
+            # Contract value V_c in common reward units; the shaped value is V_c - Phi(s).
+            return hazard_readout(logits, self.cfg.time_bin_edges, self.contract)["value"]
+        outputs = self.value_head(last)
         if self.cfg.task_names:
             ids = self.task_indices(batch, outputs.device)
             # Evaluate all heads before gathering: safe even for single-task DDP batches.

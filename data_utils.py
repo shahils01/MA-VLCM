@@ -19,7 +19,8 @@ OBSERVATION_NAMES = (
     "position_x", "position_y", "sin_yaw", "cos_yaw", "velocity_0", "velocity_1",
     "relative_goal_x", "relative_goal_y", "distance_to_goal", "nearest_robot_distance",
 )
-INDEX_VERSION = 7
+INDEX_VERSION = 8
+CONTRACT_KEYS = ("tau", "event", "contract_return", "progress", "potential")
 
 
 def episode_path_key(path):
@@ -130,11 +131,17 @@ def read_episode(path, summary_path, cache_dir=None):
     if task_domain == "formation_control":
         bounds = formation["robot_center_bounds_m"]
     elif task_domain == "goal_to_goal":
-        grid = first["navigation"]["grid"]
+        navigation = first["navigation"]
+        grid = navigation["grid"] if "grid" in navigation else navigation["arena_bounds_m"]
         bounds = [*grid[0], *grid[1]]
     else:
         raise ValueError(f"Unsupported task domain {task_domain!r} in {path}")
     times = torch.tensor([state["episode_meta"]["sim_time_s"] for state in states], dtype=torch.float64)
+    # Recorded team progress p(s) in [0, 1]: a label and the shaping potential, never an input.
+    team_progress = torch.tensor([
+        float(s["progress"]["target"]) if isinstance(s.get("progress"), dict) and "target" in s["progress"]
+        else float(np.mean([a["progress"] for a in s["agents"]])) if all("progress" in a for a in s["agents"])
+        else float("nan") for s in states], dtype=torch.float32)
     obs = torch.tensor(np.asarray(observations), dtype=torch.float32)
     if not torch.isfinite(obs).all() or not torch.isfinite(torch.tensor(rewards)).all() or not (times[1:] > times[:-1]).all():
         raise ValueError(f"Invalid states, rewards or timestamps in {path}")
@@ -158,6 +165,7 @@ def read_episode(path, summary_path, cache_dir=None):
         "has_formation_context": has_context,
         "adj": torch.tensor(np.asarray(adjacency), dtype=torch.float32),
         "timestamps": times, "rewards": torch.tensor(rewards, dtype=torch.float64),
+        "team_progress": team_progress,
         "control_rewards": control_rewards, "capture_hz": float(first["capture_hz"]),
         "control_hz": float(first["control_hz"]), "num_agents": len(first["agents"]),
         "stage": summary["checkpoint"]["stage"], "policy_id": summary["checkpoint"]["sha256"],
@@ -218,12 +226,23 @@ def discounted_returns(episode, gamma=0.99, source="sampled", indices=None):
     return values.float()
 
 
-def prepare_episode(episode, gamma=0.99, source="sampled", image_hz=5.0, discount_reference_hz=0.):
+def prepare_episode(episode, gamma=0.99, source="sampled", image_hz=5.0, discount_reference_hz=0.,
+                    contract=None, target="native"):
+    """Native targets need a complete episode; contract labels also cover timeouts (censored)."""
     # gamma is defined at the reference rate. Never invent missing control rewards.
     control_gamma = gamma ** (discount_reference_hz / episode["control_hz"]) if discount_reference_hz else gamma
     indices = frame_indices(episode, image_hz)
-    return dict(episode, selected_indices=indices, control_gamma=control_gamma,
-                returns=discounted_returns(episode, control_gamma, source, indices))
+    prepared = dict(episode, selected_indices=indices, control_gamma=control_gamma)
+    if contract is not None:
+        from contract import episode_labels
+        prepared.update(episode_labels(episode, indices, contract))
+    if target == "contract":
+        prepared["returns"] = prepared["contract_return"]
+    elif episode["complete"]:
+        prepared["returns"] = discounted_returns(episode, control_gamma, source, indices)
+    else:
+        prepared["returns"] = torch.full((len(indices),), float("nan"))
+    return prepared
 
 
 def split_episodes(episodes, seed=42, validation_fraction=0.1, test_fraction=0.1):
@@ -332,9 +351,12 @@ class FormationClipDataset(Dataset):
             "frame_mask": frame_mask,
             "times": (ep["timestamps"][frame_indices] - ep["timestamps"][frame_indices[-1]]).float(),
             "target": ep["returns"][anchor],
+            **{key: ep[key][anchor] for key in CONTRACT_KEYS if key in ep},
             "metadata": {"episode": ep["path"], "anchor": anchor, "stage": ep["stage"],
                          "num_agents": ep["num_agents"], "success": ep["success"],
-                         "task_domain": ep.get("task_domain", "formation_control")},
+                         "task_domain": ep.get("task_domain", "formation_control"),
+                         "noise": ep.get("noise", "unspecified"),
+                         "termination_reason": ep["termination_reason"]},
         }
         if "formation_context" in ep:
             row["formation_context"] = ep["formation_context"][frame_indices]
@@ -358,7 +380,7 @@ def collate_clips(rows):
                 batch[key][i, :, :n, :n] = row[key]
             else:
                 batch[key][i, :, :n] = row[key]
-    for key in ("frame_mask", "times", "target", "vl_features", "formation_context", "task_id"):
+    for key in ("frame_mask", "times", "target", "vl_features", "formation_context", "task_id", *CONTRACT_KEYS):
         if key in rows[0]:
             batch[key] = torch.stack([row[key] for row in rows])
     for key in ("images", "prompt", "metadata"):
@@ -377,6 +399,8 @@ def training_statistics(episodes, clip_stride=1, include_terminal=True):
         ep["returns"][:len(ep["returns"]) - int(not include_terminal and ep["complete"])][::clip_stride]
         for ep in episodes
     ])
+    # Censored (timeout) episodes carry no return target; they only enter hazard heads.
+    targets = targets[torch.isfinite(targets)]
     return {
         "obs_mean": observations.mean(0), "obs_std": observations.std(0, unbiased=False).clamp_min(1e-5),
         "target_mean": targets.mean(), "target_std": targets.std(unbiased=False).clamp_min(1e-5),
