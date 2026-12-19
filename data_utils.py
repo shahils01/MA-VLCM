@@ -289,9 +289,9 @@ def feature_cache_path(episode, cfg, cache_dir):
 
 
 class FeatureBatches(Dataset):
-    """CPU workers decode the next image batch while the GPU encodes this one."""
-    def __init__(self, episodes, batch_size):
-        self.episodes, self.batch_size = episodes, batch_size
+    """CPU workers decode and preprocess the next image batch while the GPU encodes this one."""
+    def __init__(self, episodes, batch_size, preprocess=None):
+        self.episodes, self.batch_size, self.preprocess = episodes, batch_size, preprocess
         self.batches = [(i, start) for i, ep in enumerate(episodes)
                         for start in range(0, len(ep["selected_indices"]), batch_size)]
 
@@ -302,23 +302,30 @@ class FeatureBatches(Dataset):
         i, start = self.batches[index]
         ep = self.episodes[i]
         images = read_images(ep, ep["selected_indices"][start:start + self.batch_size])
-        return i, start, images, [ep["prompt"]] * len(images)
+        prompts = [ep["prompt"]] * len(images)
+        payload = (images, prompts) if self.preprocess is None else self.preprocess(images, prompts)
+        return i, start, len(images), payload
 
 
 def cache_features(episodes, encoder, cfg, cache_dir, num_workers=0):
+    """Encoders with cpu_preprocessor/encode_inputs (SmolVLMBackbone) preprocess in the
+    workers; one-thread preprocessing in the main process otherwise starves the GPU."""
     from torch.utils.data import DataLoader
     from tqdm.auto import tqdm
 
     Path(cache_dir).mkdir(parents=True, exist_ok=True)
     encoder.eval()
     episodes = [ep for ep in episodes if not feature_cache_path(ep, cfg, cache_dir).exists()]
-    batches = FeatureBatches(episodes, cfg.vl_batch_size)
+    split = hasattr(encoder, "encode_inputs") and hasattr(encoder, "cpu_preprocessor")
+    batches = FeatureBatches(episodes, cfg.vl_batch_size, encoder.cpu_preprocessor if split else None)
     loader = DataLoader(batches, batch_size=None, num_workers=num_workers,
-                        **({"prefetch_factor": 2} if num_workers else {}))
+                        pin_memory=split and torch.cuda.is_available(),
+                        **({"prefetch_factor": 4, "persistent_workers": True} if num_workers else {}))
     blocks = []
-    for i, start, images, prompts in tqdm(loader, desc="SmolVLM feature cache"):
-        blocks.append(encoder(images, prompts).detach().cpu().half())
-        if start + len(images) == len(episodes[i]["selected_indices"]):
+    for i, start, count, payload in tqdm(loader, desc="SmolVLM feature cache"):
+        features = encoder.encode_inputs(payload) if split else encoder(*payload)
+        blocks.append(features.detach().cpu().half())
+        if start + count == len(episodes[i]["selected_indices"]):
             save_tensor_file(torch.cat(blocks), feature_cache_path(episodes[i], cfg, cache_dir))
             blocks = []
 

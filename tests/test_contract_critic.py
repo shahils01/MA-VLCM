@@ -1,5 +1,7 @@
 """Common reward contract, censored outcome-time heads and the four-case launcher flow."""
+from functools import partial
 from io import BytesIO
+import os
 import json
 import math
 from pathlib import Path
@@ -13,13 +15,34 @@ import torch
 
 from contract import (DEFAULT_BIN_EDGES, OUTCOMES, RewardContract, hazard_nll, hazard_readout,
                       outcome_index)
-from data_utils import feature_cache_path, prepare_episode, read_episode
+from data_utils import cache_features, feature_cache_path, prepare_episode, read_episode
 from model import ModelConfig, MultimodalValueModel
 from test_multitask_value import fixture_episode
 
 torch.set_num_threads(1)
 ROOT = Path(__file__).resolve().parents[1]
 TASKS = ("formation_control", "goal_to_goal")
+
+
+def _pixel_inputs(scale, images, prompts):
+    """Stands in for smolvlm_inputs; records which process did the preprocessing."""
+    pixels = torch.tensor([image.getpixel((0, 0))[0] for image in images]).float()
+    return dict(pixels=pixels * scale, pid=torch.full((len(images),), os.getpid()))
+
+
+class SplitEncoder(torch.nn.Module):
+    """Same interface as SmolVLMBackbone: cpu_preprocessor + encode_inputs."""
+    def __init__(self):
+        super().__init__()
+        self.pids = set()
+
+    @property
+    def cpu_preprocessor(self):
+        return partial(_pixel_inputs, 1.)
+
+    def encode_inputs(self, inputs):
+        self.pids.update(inputs["pid"].tolist())
+        return inputs["pixels"][:, None].repeat(1, 8)
 
 
 def add_progress(path):
@@ -167,6 +190,20 @@ class ContractTests(unittest.TestCase):
             saved = torch.load(root / "contract_outcome/best.pt", weights_only=True)
             self.assertEqual(saved["model_config"]["head_type"], "outcome_time")
 
+
+    def test_feature_cache_preprocesses_in_workers_with_identical_features(self):
+        with tempfile.TemporaryDirectory() as temp:
+            episodes = [prepare_episode(read_episode(*fixture_episode(temp, 1, task)), .99, "control", 10., 20.)
+                        for task in TASKS]
+            cfg = ModelConfig(vl_hidden_dim=8, vl_batch_size=3)
+            for workers in (0, 2):
+                directory = Path(temp) / f"cache_{workers}"
+                encoder = SplitEncoder()
+                cache_features(episodes, encoder, cfg, directory, num_workers=workers)
+                self.assertEqual(encoder.pids == {os.getpid()}, workers == 0)
+                for ep in episodes:
+                    features = torch.load(feature_cache_path(ep, cfg, directory), weights_only=True)
+                    torch.testing.assert_close(features[:, 0].float(), torch.tensor([0., 40., 80., 120.]))
 
 if __name__ == "__main__":
     unittest.main()

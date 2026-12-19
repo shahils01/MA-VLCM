@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 from torch import nn
@@ -39,6 +40,23 @@ class ModelConfig:
     reward_contract: dict = None
 
 
+def smolvlm_inputs(processor, images, prompts, dtype=None):
+    """CPU-only chat template, image resize/tiling and normalization for one batch.
+    dtype casts pixels to the model dtype early (and the pixel mask to bool), cutting
+    the worker-to-GPU transfer ~3x; encode_inputs would cast them identically anyway."""
+    texts = [processor.apply_chat_template([
+        {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt}]}
+    ], add_generation_prompt=True) for prompt in prompts]
+    # A nested image list denotes one image per example, rather than a multi-image example.
+    inputs = dict(processor(text=texts, images=[[image] for image in images],
+                            padding=True, return_tensors="pt"))
+    if dtype is not None:
+        inputs["pixel_values"] = inputs["pixel_values"].to(dtype)
+        if "pixel_attention_mask" in inputs:
+            inputs["pixel_attention_mask"] = inputs["pixel_attention_mask"].bool()
+    return inputs
+
+
 class SmolVLMBackbone(nn.Module):
     """Encode each image with its instruction; skip generation and vocabulary logits."""
 
@@ -74,34 +92,35 @@ class SmolVLMBackbone(nn.Module):
     def train(self, mode=True):
         return super().train(mode and not self.frozen)
 
-    def forward(self, images, prompts):
+    @property
+    def cpu_preprocessor(self):
+        """Picklable CPU-side preprocessing, so DataLoader workers can run it."""
+        return partial(smolvlm_inputs, self.processor, dtype=next(self.model.parameters()).dtype)
+
+    def encode_inputs(self, inputs):
+        """GPU part: move processed inputs to the model and pool the last real token."""
         device = next(self.model.parameters()).device
         dtype = next(self.model.parameters()).dtype
-        features = []
-        for start in range(0, len(images), self.cfg.vl_batch_size):
-            stop = start + self.cfg.vl_batch_size
-            texts = [self.processor.apply_chat_template([
-                {"role": "user", "content": [
-                    {"type": "image"}, {"type": "text", "text": prompt}
-                ]}
-            ], add_generation_prompt=True) for prompt in prompts[start:stop]]
-            # A nested image list denotes one image per example, rather than a multi-image example.
-            inputs = self.processor(
-                text=texts, images=[[image] for image in images[start:stop]],
-                padding=True, return_tensors="pt",
-            )
-            inputs = {
-                key: value.to(device=device, dtype=dtype if value.is_floating_point() else value.dtype)
-                for key, value in inputs.items()
-            }
-            with torch.no_grad() if self.frozen else nullcontext():
-                output = self.model(**inputs, use_cache=False, return_dict=True)
-                # The final non-padding token attends to the image and all instruction tokens.
-                positions = torch.arange(inputs["input_ids"].shape[1], device=device)
-                last = (inputs["attention_mask"] * positions).amax(-1)
-                pooled = output.last_hidden_state[torch.arange(len(last), device=device), last]
-            features.append(pooled.float())
-        return torch.cat(features)
+        inputs = {
+            key: value.to(device=device, dtype=dtype if value.is_floating_point() else value.dtype,
+                          non_blocking=True)
+            for key, value in inputs.items()
+        }
+        with torch.no_grad() if self.frozen else nullcontext():
+            output = self.model(**inputs, use_cache=False, return_dict=True)
+            # The final non-padding token attends to the image and all instruction tokens.
+            positions = torch.arange(inputs["input_ids"].shape[1], device=device)
+            last = (inputs["attention_mask"] * positions).amax(-1)
+            pooled = output.last_hidden_state[torch.arange(len(last), device=device), last]
+        return pooled.float()
+
+    def forward(self, images, prompts):
+        step = self.cfg.vl_batch_size
+        return torch.cat([
+            self.encode_inputs(smolvlm_inputs(self.processor, images[start:start + step],
+                                              prompts[start:start + step]))
+            for start in range(0, len(images), step)
+        ])
 
 
 class MultimodalValueModel(nn.Module):
