@@ -10,6 +10,17 @@ from torch import nn
 from gat import GraphAttentionEncoder
 
 
+# What each critic sees. vlm: frozen SmolVLM features of image + instruction;
+# cnn: a small CNN trained on the same images; state: robot states through the graph encoder.
+CRITIC_INPUTS = {
+    "vlm_state": ("vlm", "state"),      # the original critic
+    "state_only": ("state",),
+    "cnn_state": ("cnn", "state"),
+    "vlm_only": ("vlm",),
+    "cnn_only": ("cnn",),
+}
+
+
 @dataclass
 class ModelConfig:
     model_id: str = "HuggingFaceTB/SmolVLM-500M-Instruct"
@@ -38,6 +49,14 @@ class ModelConfig:
     num_outcomes: int = 0
     progress_head: bool = False
     reward_contract: dict = None
+    critic_inputs: str = "vlm_state"
+    # The instruction text tells the VLM which task it is looking at. Critics without the
+    # VLM get the task as a learned label instead; empty = no label.
+    task_label_names: tuple = ()
+
+    @property
+    def parts(self):
+        return CRITIC_INPUTS[self.critic_inputs]
 
 
 def smolvlm_inputs(processor, images, prompts, dtype=None):
@@ -123,6 +142,25 @@ class SmolVLMBackbone(nn.Module):
         ])
 
 
+class SmallCNN(nn.Module):
+    """About 0.4M trainable weights: 96x96 RGB -> 6x6 grid -> one vector per image.
+    The grid is flattened, not averaged, so robot and goal positions are kept."""
+
+    def __init__(self, width):
+        super().__init__()
+        layers, channels = [], 3
+        for out in (16, 32, 64, 64):
+            layers += [nn.Conv2d(channels, out, 3, stride=2, padding=1), nn.GroupNorm(8, out), nn.GELU()]
+            channels = out
+        self.net = nn.Sequential(*layers, nn.Flatten(), nn.Linear(64 * 6 * 6, width))
+
+    def forward(self, pixels):
+        """uint8 images [batch, time, 3, 96, 96] -> [batch, time, width]"""
+        b, t = pixels.shape[:2]
+        images = pixels.flatten(0, 1).float() / 127.5 - 1.0
+        return self.net(images).reshape(b, t, -1)
+
+
 class MultimodalValueModel(nn.Module):
     def __init__(self, cfg, device=torch.device("cpu"), load_backbone=True):
         super().__init__()
@@ -141,11 +179,19 @@ class MultimodalValueModel(nn.Module):
         if cfg.task_names:
             self.register_buffer("task_target_mean", torch.zeros(len(cfg.task_names)))
             self.register_buffer("task_target_std", torch.ones(len(cfg.task_names)))
-        self.visual = nn.Sequential(nn.LayerNorm(cfg.vl_hidden_dim), nn.Linear(cfg.vl_hidden_dim, cfg.d_model))
-        self.graph = GraphAttentionEncoder(
-            cfg.robot_obs_dim, cfg.d_model, cfg.gnn_layers, cfg.attention_heads, cfg.dropout
-        )
-        self.fuse = nn.Sequential(nn.Linear(2 * cfg.d_model, cfg.d_model), nn.GELU())
+        if "vlm" in cfg.parts:
+            self.visual = nn.Sequential(nn.LayerNorm(cfg.vl_hidden_dim), nn.Linear(cfg.vl_hidden_dim, cfg.d_model))
+        if "cnn" in cfg.parts:
+            self.cnn = SmallCNN(cfg.d_model)
+        if "state" in cfg.parts:
+            self.graph = GraphAttentionEncoder(
+                cfg.robot_obs_dim, cfg.d_model, cfg.gnn_layers, cfg.attention_heads, cfg.dropout
+            )
+        elif cfg.formation_context:
+            raise ValueError("Formation context is robot state; image-only critics cannot use it")
+        self.fuse = nn.Sequential(nn.Linear(len(cfg.parts) * cfg.d_model, cfg.d_model), nn.GELU())
+        if cfg.task_label_names:
+            self.task_label = nn.Embedding(len(cfg.task_label_names), cfg.d_model)
         self.time_embedding = nn.Sequential(nn.Linear(1, cfg.d_model), nn.Tanh())
         if cfg.formation_context:
             # Continuous hold fraction and fraction of robots in the settling latch.
@@ -193,18 +239,30 @@ class MultimodalValueModel(nn.Module):
             return (targets - self.task_target_mean[ids]) / self.task_target_std[ids]
         return (targets - self.target_mean) / self.target_std
 
-    def forward(self, batch, return_normalized=False, return_outputs=False):
+    def vlm_features(self, batch):
         features = batch.get("vl_features")
         if features is None:
             b, t = batch["frame_mask"].shape
             images = [image for clip in batch["images"] for image in clip]
             prompts = [prompt for prompt in batch["prompt"] for _ in range(t)]
             features = self.backbone(images, prompts).reshape(b, t, -1)
-        observations = (batch["robot_obs"] - self.obs_mean) / self.obs_std
-        graph = self.graph(observations, batch["adj"], batch["robot_mask"])
-        visual = self.visual(features.float())
-        fused = self.fuse(torch.cat((visual, graph), dim=-1))
+        return features.float()
+
+    def forward(self, batch, return_normalized=False, return_outputs=False):
+        encoded = []
+        if "vlm" in self.cfg.parts:
+            encoded.append(self.visual(self.vlm_features(batch)))
+        if "cnn" in self.cfg.parts:
+            encoded.append(self.cnn(batch["pixels"]))
+        if "state" in self.cfg.parts:
+            observations = (batch["robot_obs"] - self.obs_mean) / self.obs_std
+            encoded.append(self.graph(observations, batch["adj"], batch["robot_mask"]))
+        fused = self.fuse(torch.cat(encoded, dim=-1))
         fused = fused + self.time_embedding(batch["times"].unsqueeze(-1))
+        if self.cfg.task_label_names:
+            names = self.cfg.task_label_names
+            ids = torch.tensor([names.index(task) for task in batch["task_domain"]], device=fused.device)
+            fused = fused + self.task_label(ids)[:, None]
         if self.cfg.formation_context:
             fused = fused + self.context_embedding(batch["formation_context"].float())
         temporal = self.temporal(fused, src_key_padding_mask=~batch["frame_mask"])

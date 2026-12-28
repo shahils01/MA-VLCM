@@ -15,11 +15,11 @@ from torch.utils.data import DataLoader, WeightedRandomSampler
 from accelerate import Accelerator, DataLoaderConfiguration
 from accelerate.utils import broadcast_object_list, set_seed
 
-from data_utils import (FormationClipDataset, cache_features, collate_clips,
+from data_utils import (FormationClipDataset, cache_features, cache_pixels, collate_clips,
                         discover_episodes, feature_cache_path, prepare_episode,
                         read_episode, save_tensor_file, split_episodes, training_statistics,
                         episode_path_key)
-from model import ModelConfig, MultimodalValueModel, SmolVLMBackbone
+from model import CRITIC_INPUTS, ModelConfig, MultimodalValueModel, SmolVLMBackbone
 from train import evaluate_test
 from contract import DEFAULT_BIN_EDGES, OUTCOMES, RewardContract, hazard_nll
 from contract_eval import evaluate_outcome
@@ -280,7 +280,10 @@ def parse_args(argv=None):
     p.add_argument("--validation-fraction", type=float, default=.1, help="For the new task only; old formation partitions are preserved")
     p.add_argument("--test-fraction", type=float, default=.1)
     p.add_argument("--mixed-precision", choices=["no", "fp16", "bf16"], default="bf16")
+    p.add_argument("--critic-inputs", choices=tuple(CRITIC_INPUTS), default="vlm_state",
+                   help="What the critic sees; every variant except vlm_state replaces or removes the VLM or the robot state")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--split-seed", type=int, default=None, help="Seed of the train/validation/test split; default: --seed")
     p.add_argument("--patience", type=int, default=6)
     p.add_argument("--checkpoint-every", type=int, default=2)
     p.add_argument("--skip-test", action="store_true")
@@ -289,6 +292,7 @@ def parse_args(argv=None):
     p.add_argument("--wandb-project", default="ma-vlcm-multitask")
     p.add_argument("--wandb-entity", default="")
     p.add_argument("--wandb-run-name", default="")
+    p.add_argument("--wandb-group", default="")
     p.add_argument("--model-id", default=ModelConfig.model_id)
     p.add_argument("--model-revision", default="main")
     p.add_argument("--clip-len", type=int, choices=(6,8), default=6)
@@ -322,6 +326,12 @@ def parse_args(argv=None):
         p.error("Task heads require --task-normalization")
     if a.init_checkpoint and (a.task_normalization or a.formation_context or a.value_head_mode != "shared"):
         p.error("The new ablations start fresh; omit --init-checkpoint to keep their initialization comparable")
+    if a.init_checkpoint and a.critic_inputs != "vlm_state":
+        p.error("--init-checkpoint belongs to the vlm_state critic")
+    if "state" not in CRITIC_INPUTS[a.critic_inputs]:
+        a.formation_context = False  # hold/settling fractions are robot state
+    if a.split_seed is None:
+        a.split_seed = a.seed
     if a.split_manifest and a.init_checkpoint:
         p.error("Use the checkpoint's splits or --split-manifest, not both")
     if a.cache_only and a.resume:
@@ -416,9 +426,12 @@ def main():
             head_type=a.head_type, time_bin_edges=DEFAULT_BIN_EDGES if outcome_time else (),
             num_outcomes=len(OUTCOMES) if outcome_time else 0,
             progress_head=outcome_time and a.progress_loss_weight > 0,
-            reward_contract=contract.to_dict() if outcome_time else None)
+            reward_contract=contract.to_dict() if outcome_time else None,
+            critic_inputs=a.critic_inputs,
+            task_label_names=() if "vlm" in CRITIC_INPUTS[a.critic_inputs] else tuple(tasks))
     if a.resume and (cfg.value_head_mode != a.value_head_mode or bool(cfg.task_names) != a.task_normalization
-                     or cfg.formation_context != a.formation_context or cfg.head_type != a.head_type):
+                     or cfg.formation_context != a.formation_context or cfg.head_type != a.head_type
+                     or cfg.critic_inputs != a.critic_inputs):
         raise ValueError("Resume requires the original head, normalization and context flags")
     a.dataset = a.formation_dataset
     a.additional_datasets = [a.gotogoal_dataset] if "goal_to_goal" in tasks else []
@@ -451,16 +464,16 @@ def main():
             else:
                 excluded[task] += 1
     if initial:
-        partitions = joint_splits(episodes,initial["run"],a.seed,a.validation_fraction,a.test_fraction)
+        partitions = joint_splits(episodes,initial["run"],a.split_seed,a.validation_fraction,a.test_fraction)
     elif a.split_manifest:
         partitions = manifest_partitions(episodes,json.loads(Path(a.split_manifest).read_text()),
-                                          a.seed,a.validation_fraction,a.test_fraction)
+                                          a.split_seed,a.validation_fraction,a.test_fraction)
     else:
         # Separate task RNGs keep formation holdouts identical in all three experiments.
         partitions = {name:[] for name in ("train","validation","test")}
         for task in tasks:
             task_splits = split_episodes([ep for ep in episodes if ep["task_domain"]==task],
-                                        a.seed,a.validation_fraction,a.test_fraction)
+                                        a.split_seed,a.validation_fraction,a.test_fraction)
             for name in partitions:
                 partitions[name].extend(task_splits[name])
     splits = training_partitions(partitions,a.training_tasks)
@@ -498,8 +511,14 @@ def main():
         reward_contract=contract.to_dict(),
         splits={name:[ep["identity"] for ep in refs] for name,refs in splits.items()}),sort_keys=True).encode()).hexdigest()
     used = {name:refs for name,refs in splits.items() if name!="test" or not a.skip_test}
-    feature_dir = cache/"features"
-    missing = [ep for refs in used.values() for ep in refs if not feature_cache_path(ep,cfg,feature_dir).exists()]
+    feature_dir, pixel_dir = cache/"features", cache/"pixels"
+    missing = []
+    if "vlm" in cfg.parts:
+        missing = [ep for refs in used.values() for ep in refs if not feature_cache_path(ep,cfg,feature_dir).exists()]
+    if "cnn" in cfg.parts:
+        with accelerator.main_process_first():
+            written = cache_pixels([ep for refs in used.values() for ep in refs],pixel_dir,a.num_workers)
+        accelerator.print(f"Wrote small images for {written} episodes to {pixel_dir}",flush=True)
     accelerator.wait_for_everyone()
     # Every rank computes its own disjoint episode shard, including during cache creation.
     assigned = missing[accelerator.process_index::accelerator.num_processes]
@@ -512,7 +531,7 @@ def main():
     accelerator.wait_for_everyone()
     if a.cache_only:
         if accelerator.is_main_process:
-            manifest = dict(seed=a.seed,validation_fraction=a.validation_fraction,test_fraction=a.test_fraction,
+            manifest = dict(seed=a.split_seed,validation_fraction=a.validation_fraction,test_fraction=a.test_fraction,
                             splits={name:[ep["identity"] for ep in refs] for name,refs in partitions.items()})
             (root/"split_manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
             report = dict(model_config=asdict(cfg),episodes=sum(len(refs) for refs in used.values()),
@@ -524,7 +543,7 @@ def main():
         accelerator.end_training()
         return
     datasets = {name:JointClipDataset(refs,cfg.clip_len,a.clip_stride,feature_dir,cfg,
-                    include_terminal=False,task_statistics=task_stats,
+                    include_terminal=False,pixel_dir=pixel_dir,task_statistics=task_stats,
                     balance_agent_counts=a.balance_agent_counts) for name,refs in used.items()}
     generator = torch.Generator()
     sampler = (WeightedRandomSampler(datasets["train"].sample_weights,len(datasets["train"]),replacement=True,generator=generator)
@@ -575,7 +594,9 @@ def main():
             raise ValueError("epochs must exceed the resumed epoch")
     run = dict(args=vars(a),model_config=asdict(cfg),signature=signature,
         initial_checkpoint=str(Path(a.init_checkpoint).resolve()) if initial else None, task_statistics=task_stats,
-        initialization="warm_start" if initial else "pretrained SmolVLM-500M with fresh critic layers",
+        initialization="warm_start" if initial else "pretrained SmolVLM-500M with fresh critic layers"
+                       if "vlm" in cfg.parts else "fresh critic layers, no VLM",
+        critic_inputs=list(cfg.parts), trainable_parameters=sum(p.numel() for p in model.parameters() if p.requires_grad),
         selection=selection,
         return_definition=("Common contract: exp(-rho tau) R[outcome] - c (1 - exp(-rho tau))/rho; "
                            "shaped value V_c - Phi, Phi = -k (1 - team progress); timeouts censored"
@@ -606,7 +627,7 @@ def main():
         (root/"run.json").write_text(json.dumps(run,indent=2)+"\n")
     if a.wandb:
         accelerator.init_trackers(a.wandb_project,config=vars(a),init_kwargs={"wandb":{
-            "name":a.wandb_run_name or None,"entity":a.wandb_entity or None}})
+            "name":a.wandb_run_name or None,"entity":a.wandb_entity or None,"group":a.wandb_group or None}})
     model,optimizer,train_loader = accelerator.prepare(model,optimizer,train_loader)
     baselines = {task:stats["target_mean"] for task,stats in task_stats.items()}
 

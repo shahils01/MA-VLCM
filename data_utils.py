@@ -1,6 +1,7 @@
 """Formation episode archives, causal clips, and return targets at recorded times."""
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from io import BytesIO
 import json
@@ -330,15 +331,49 @@ def cache_features(episodes, encoder, cfg, cache_dir, num_workers=0):
             blocks = []
 
 
+PIXEL_SIZE = 96  # what SmallCNN sees; robots (6 px) and goal crosses are still clear
+
+
+def pixel_cache_path(episode, cache_dir):
+    identity = [1, episode["identity"], PIXEL_SIZE, episode["selected_indices"]]
+    key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    return Path(cache_dir) / f"{key}.pt"
+
+
+def cache_episode_pixels(episode, cache_dir):
+    """Save an episode's selected images as uint8 [frames, 3, 96, 96]."""
+    images = read_images(episode, episode["selected_indices"])
+    small = [np.asarray(image.resize((PIXEL_SIZE, PIXEL_SIZE), Image.BILINEAR)) for image in images]
+    save_tensor_file(torch.from_numpy(np.stack(small)).permute(0, 3, 1, 2).contiguous(),
+                     pixel_cache_path(episode, cache_dir))
+
+
+def cache_pixels(episodes, cache_dir, num_workers=0):
+    Path(cache_dir).mkdir(parents=True, exist_ok=True)
+    missing = [ep for ep in episodes if not pixel_cache_path(ep, cache_dir).exists()]
+    # Threads are enough: reading files and decoding PNGs release the interpreter lock.
+    with ThreadPoolExecutor(max_workers=max(1, num_workers)) as pool:
+        for _ in pool.map(lambda ep: cache_episode_pixels(ep, cache_dir), missing):
+            pass
+    return len(missing)
+
+
 class FormationClipDataset(Dataset):
-    def __init__(self, episodes, clip_len=6, clip_stride=1, feature_dir=None, cfg=None, include_terminal=True):
+    def __init__(self, episodes, clip_len=6, clip_stride=1, feature_dir=None, cfg=None, include_terminal=True,
+                 pixel_dir=None):
         self.episodes = episodes
+        self.parts = ("vlm", "state") if cfg is None else cfg.parts
         self.clip_len = clip_len
         self.samples = [(i, anchor) for i, ep in enumerate(episodes)
                         for anchor in range(0, len(ep["selected_indices"]) - int(not include_terminal and ep["complete"]), clip_stride)]
-        self.features = None if feature_dir is None else [
+        self.features = None if feature_dir is None or "vlm" not in self.parts else [
             # Keep cached fp16 features compact in CPU RAM and in transfers.
             torch.load(feature_cache_path(ep, cfg, feature_dir), map_location="cpu", weights_only=True)
+            for ep in episodes
+        ]
+        # Memory-mapped, so all workers and runs on a node share one copy.
+        self.pixels = None if "cnn" not in self.parts else [
+            torch.load(pixel_cache_path(ep, pixel_dir), map_location="cpu", weights_only=True, mmap=True)
             for ep in episodes
         ]
 
@@ -367,10 +402,12 @@ class FormationClipDataset(Dataset):
         }
         if "formation_context" in ep:
             row["formation_context"] = ep["formation_context"][frame_indices]
-        if self.features is None:
-            row.update(images=read_images(ep, frame_indices.tolist()), prompt=ep["prompt"])
-        else:
+        if self.features is not None:
             row["vl_features"] = self.features[ep_index][selected]
+        elif "vlm" in self.parts:
+            row.update(images=read_images(ep, frame_indices.tolist()), prompt=ep["prompt"])
+        if self.pixels is not None:
+            row["pixels"] = self.pixels[ep_index][selected]
         return row
 
 
@@ -387,7 +424,7 @@ def collate_clips(rows):
                 batch[key][i, :, :n, :n] = row[key]
             else:
                 batch[key][i, :, :n] = row[key]
-    for key in ("frame_mask", "times", "target", "vl_features", "formation_context", "task_id", *CONTRACT_KEYS):
+    for key in ("frame_mask", "times", "target", "vl_features", "pixels", "formation_context", "task_id", *CONTRACT_KEYS):
         if key in rows[0]:
             batch[key] = torch.stack([row[key] for row in rows])
     for key in ("images", "prompt", "metadata"):
