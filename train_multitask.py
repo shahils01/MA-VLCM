@@ -16,10 +16,10 @@ from accelerate import Accelerator, DataLoaderConfiguration
 from accelerate.utils import broadcast_object_list, set_seed
 
 from data_utils import (FormationClipDataset, cache_features, cache_pixels, collate_clips,
-                        discover_episodes, feature_cache_path, prepare_episode,
+                        discover_episodes, feature_cache_path, fit_grid_projection, prepare_episode,
                         read_episode, save_tensor_file, split_episodes, training_statistics,
                         episode_path_key)
-from model import CRITIC_INPUTS, ModelConfig, MultimodalValueModel, SmolVLMBackbone
+from model import CRITIC_INPUTS, VLM_PARTS, ModelConfig, MultimodalValueModel, SmolVLMBackbone
 from train import evaluate_test
 from contract import DEFAULT_BIN_EDGES, OUTCOMES, RewardContract, hazard_nll
 from contract_eval import evaluate_outcome
@@ -102,8 +102,9 @@ def training_partitions(partitions, training_tasks):
     return selected
 
 
-def manifest_partitions(episodes, manifest, seed, validation_fraction, test_fraction):
-    """Reuse the full 3–6-agent split when selecting only 3 and 5 agents."""
+def manifest_partitions(episodes, manifest, seed, validation_fraction, test_fraction, split_new=False):
+    """Reuse the full 3–6-agent split when selecting only 3 and 5 agents.
+    With split_new, episodes added after the manifest was written are split among themselves."""
     expected = dict(seed=seed, validation_fraction=validation_fraction, test_fraction=test_fraction)
     if any(manifest.get(key) != value for key, value in expected.items()):
         raise ValueError("Split manifest seed/fractions differ from this run")
@@ -115,6 +116,10 @@ def manifest_partitions(episodes, manifest, seed, validation_fraction, test_frac
             assignment[identity] = name
     result = {name: [] for name in ("train", "validation", "test")}
     scenarios = {}
+    if split_new:
+        new = [ep for ep in episodes if ep["identity"] not in assignment]
+        for name, refs in split_episodes(new, seed, validation_fraction, test_fraction).items():
+            assignment.update({ep["identity"]: name for ep in refs})
     for ep in episodes:
         if ep["identity"] not in assignment:
             raise ValueError(f"Episode missing from split manifest: {ep['path']}")
@@ -241,7 +246,10 @@ def parse_args(argv=None):
     p.add_argument("--experiment", choices=["legacy"] + list(EXPERIMENTS), default="legacy")
     p.add_argument("--num-agents", nargs="+", type=int)
     p.add_argument("--split-manifest", default="", help="Reuse a superset's episode splits, including for the 3/5-agent subset")
+    p.add_argument("--split-new-episodes", action="store_true", help="Split episodes the manifest does not list, instead of failing")
     p.add_argument("--cache-only", action="store_true", help="Build frozen features and split manifest, then exit before critic training")
+    p.add_argument("--cache-shard", nargs=2, type=int, default=(0, 1), metavar=("K", "N"),
+                   help="With --cache-only: encode every N-th episode starting at K, so N jobs can share the work")
     p.add_argument("--require-cuda", action="store_true", help="Fail clearly instead of training on CPU when a GPU job cannot see CUDA")
     p.add_argument("--expected-visible-gpus", type=int, default=0, help="Require this many visible CUDA GPUs; 0 disables the check")
     p.add_argument("--init-checkpoint", default="", help="Optional frozen-backbone best.pt; required for legacy mode; starts a new optimizer")
@@ -336,6 +344,8 @@ def parse_args(argv=None):
         p.error("Use the checkpoint's splits or --split-manifest, not both")
     if a.cache_only and a.resume:
         p.error("--cache-only does not resume critic training")
+    if not 0 <= a.cache_shard[0] < a.cache_shard[1] or (a.cache_shard[1] > 1 and not a.cache_only):
+        p.error("--cache-shard needs 0 <= K < N and --cache-only")
     if a.expected_visible_gpus < 0:
         p.error("--expected-visible-gpus must be nonnegative")
     if min(a.discount_reference_hz, a.expected_control_hz, a.expected_capture_hz) < 0 or a.prefetch_factor < 1:
@@ -428,7 +438,7 @@ def main():
             progress_head=outcome_time and a.progress_loss_weight > 0,
             reward_contract=contract.to_dict() if outcome_time else None,
             critic_inputs=a.critic_inputs,
-            task_label_names=() if "vlm" in CRITIC_INPUTS[a.critic_inputs] else tuple(tasks))
+            task_label_names=() if VLM_PARTS & set(CRITIC_INPUTS[a.critic_inputs]) else tuple(tasks))
     if a.resume and (cfg.value_head_mode != a.value_head_mode or bool(cfg.task_names) != a.task_normalization
                      or cfg.formation_context != a.formation_context or cfg.head_type != a.head_type
                      or cfg.critic_inputs != a.critic_inputs):
@@ -467,7 +477,7 @@ def main():
         partitions = joint_splits(episodes,initial["run"],a.split_seed,a.validation_fraction,a.test_fraction)
     elif a.split_manifest:
         partitions = manifest_partitions(episodes,json.loads(Path(a.split_manifest).read_text()),
-                                          a.split_seed,a.validation_fraction,a.test_fraction)
+                                          a.split_seed,a.validation_fraction,a.test_fraction,a.split_new_episodes)
     else:
         # Separate task RNGs keep formation holdouts identical in all three experiments.
         partitions = {name:[] for name in ("train","validation","test")}
@@ -512,9 +522,21 @@ def main():
         splits={name:[ep["identity"] for ep in refs] for name,refs in splits.items()}),sort_keys=True).encode()).hexdigest()
     used = {name:refs for name,refs in splits.items() if name!="test" or not a.skip_test}
     feature_dir, pixel_dir = cache/"features", cache/"pixels"
+    projection, encoder = None, None
+    if "grid" in cfg.parts:
+        feature_dir = cache/"grid_features"
+        projection_path = feature_dir/f"projection_{cfg.grid_token_dim}.pt"
+        if accelerator.is_main_process and not projection_path.exists():
+            encoder = SmolVLMBackbone(cfg,accelerator.device)
+            fit_grid_projection(splits["train"],encoder,cfg,projection_path)
+        accelerator.wait_for_everyone()
+        projection = torch.load(projection_path,map_location="cpu",weights_only=True)
+        accelerator.print(f"Token projection {projection_path}: keeps {projection['variance_kept']:.1%} of the variance",flush=True)
     missing = []
-    if "vlm" in cfg.parts:
-        missing = [ep for refs in used.values() for ep in refs if not feature_cache_path(ep,cfg,feature_dir).exists()]
+    if cfg.uses_vlm:
+        shard, shards = a.cache_shard
+        missing = [ep for ep in [ep for refs in used.values() for ep in refs][shard::shards]
+                   if not feature_cache_path(ep,cfg,feature_dir,projection).exists()]
     if "cnn" in cfg.parts:
         with accelerator.main_process_first():
             written = cache_pixels([ep for refs in used.values() for ep in refs],pixel_dir,a.num_workers)
@@ -523,11 +545,11 @@ def main():
     # Every rank computes its own disjoint episode shard, including during cache creation.
     assigned = missing[accelerator.process_index::accelerator.num_processes]
     if assigned:
-        encoder = SmolVLMBackbone(cfg,accelerator.device)
-        cache_features(assigned,encoder,cfg,feature_dir,num_workers=a.num_workers)
-        del encoder
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        encoder = encoder or SmolVLMBackbone(cfg,accelerator.device)
+        cache_features(assigned,encoder,cfg,feature_dir,num_workers=a.num_workers,projection=projection)
+    del encoder
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     accelerator.wait_for_everyone()
     if a.cache_only:
         if accelerator.is_main_process:
@@ -543,7 +565,7 @@ def main():
         accelerator.end_training()
         return
     datasets = {name:JointClipDataset(refs,cfg.clip_len,a.clip_stride,feature_dir,cfg,
-                    include_terminal=False,pixel_dir=pixel_dir,task_statistics=task_stats,
+                    include_terminal=False,pixel_dir=pixel_dir,projection=projection,task_statistics=task_stats,
                     balance_agent_counts=a.balance_agent_counts) for name,refs in used.items()}
     generator = torch.Generator()
     sampler = (WeightedRandomSampler(datasets["train"].sample_weights,len(datasets["train"]),replacement=True,generator=generator)
@@ -563,6 +585,9 @@ def main():
     else:
         for key,value in joint_stats.items():
             getattr(model,key).copy_(value)
+        if projection:
+            model.token_mean.copy_(projection["mean"])
+            model.token_basis.copy_(projection["basis"])
         if cfg.task_names:
             for i,task in enumerate(cfg.task_names):
                 model.task_target_mean[i] = task_stats[task]["target_mean"]
@@ -595,7 +620,7 @@ def main():
     run = dict(args=vars(a),model_config=asdict(cfg),signature=signature,
         initial_checkpoint=str(Path(a.init_checkpoint).resolve()) if initial else None, task_statistics=task_stats,
         initialization="warm_start" if initial else "pretrained SmolVLM-500M with fresh critic layers"
-                       if "vlm" in cfg.parts else "fresh critic layers, no VLM",
+                       if cfg.uses_vlm else "fresh critic layers, no VLM",
         critic_inputs=list(cfg.parts), trainable_parameters=sum(p.numel() for p in model.parameters() if p.requires_grad),
         selection=selection,
         return_definition=("Common contract: exp(-rho tau) R[outcome] - c (1 - exp(-rho tau))/rho; "

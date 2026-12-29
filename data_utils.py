@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import random
+import socket
 import tarfile
 
 import numpy as np
@@ -36,7 +37,7 @@ def episode_path_key(path):
 def save_tensor_file(value, path):
     """Publish complete caches/checkpoints without exposing a partially written file."""
     path = Path(path)
-    temporary = path.with_suffix(f".{os.getpid()}.tmp")
+    temporary = path.with_name(f"{path.stem}.{socket.gethostname()}.{os.getpid()}.tmp")
     torch.save(value, temporary)
     temporary.replace(path)
 
@@ -283,8 +284,10 @@ def read_images(episode, indices):
     return images
 
 
-def feature_cache_path(episode, cfg, cache_dir):
+def feature_cache_path(episode, cfg, cache_dir, projection=None):
     identity = [1, episode["identity"], episode["prompt"], cfg.model_id, cfg.model_revision, cfg.vl_dtype, cfg.image_size, episode["selected_indices"]]
+    if projection is not None:           # shortened 8x8 tokens instead of the last token
+        identity += ["grid", projection_digest(projection)]
     key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     return Path(cache_dir) / f"{key}.pt"
 
@@ -308,7 +311,7 @@ class FeatureBatches(Dataset):
         return i, start, len(images), payload
 
 
-def cache_features(episodes, encoder, cfg, cache_dir, num_workers=0):
+def cache_features(episodes, encoder, cfg, cache_dir, num_workers=0, projection=None):
     """Encoders with cpu_preprocessor/encode_inputs (SmolVLMBackbone) preprocess in the
     workers; one-thread preprocessing in the main process otherwise starves the GPU."""
     from torch.utils.data import DataLoader
@@ -316,7 +319,10 @@ def cache_features(episodes, encoder, cfg, cache_dir, num_workers=0):
 
     Path(cache_dir).mkdir(parents=True, exist_ok=True)
     encoder.eval()
-    episodes = [ep for ep in episodes if not feature_cache_path(ep, cfg, cache_dir).exists()]
+    episodes = [ep for ep in episodes if not feature_cache_path(ep, cfg, cache_dir, projection).exists()]
+    if projection is not None:
+        from model import shorten_tokens
+        on_device = {key: projection[key].to(encoder.model.device) for key in ("mean", "basis")}
     split = hasattr(encoder, "encode_inputs") and hasattr(encoder, "cpu_preprocessor")
     batches = FeatureBatches(episodes, cfg.vl_batch_size, encoder.cpu_preprocessor if split else None)
     loader = DataLoader(batches, batch_size=None, num_workers=num_workers,
@@ -325,10 +331,31 @@ def cache_features(episodes, encoder, cfg, cache_dir, num_workers=0):
     blocks = []
     for i, start, count, payload in tqdm(loader, desc="SmolVLM feature cache"):
         features = encoder.encode_inputs(payload) if split else encoder(*payload)
+        if projection is not None:
+            features = shorten_tokens(features, on_device)
         blocks.append(features.detach().cpu().half())
         if start + count == len(episodes[i]["selected_indices"]):
-            save_tensor_file(torch.cat(blocks), feature_cache_path(episodes[i], cfg, cache_dir))
+            save_tensor_file(torch.cat(blocks), feature_cache_path(episodes[i], cfg, cache_dir, projection))
             blocks = []
+
+
+def fit_grid_projection(episodes, encoder, cfg, path, images=2000):
+    """Fit and save the token projection once, on images spread evenly over training episodes."""
+    from model import fit_token_projection
+
+    frames = [(ep, index) for ep in episodes for index in ep["selected_indices"]]
+    frames = frames[::max(1, len(frames) // images)][:images]
+    tokens = [encoder([read_images(ep, [index])[0] for ep, index in frames[start:start + cfg.vl_batch_size]],
+                      [ep["prompt"] for ep, _ in frames[start:start + cfg.vl_batch_size]])
+              for start in range(0, len(frames), cfg.vl_batch_size)]
+    projection = fit_token_projection(torch.cat(tokens), cfg.grid_token_dim)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    save_tensor_file(projection, path)
+    return projection
+
+
+def projection_digest(projection):
+    return hashlib.sha256(projection["mean"].numpy().tobytes() + projection["basis"].numpy().tobytes()).hexdigest()
 
 
 PIXEL_SIZE = 96  # what SmallCNN sees; robots (6 px) and goal crosses are still clear
@@ -360,7 +387,7 @@ def cache_pixels(episodes, cache_dir, num_workers=0):
 
 class FormationClipDataset(Dataset):
     def __init__(self, episodes, clip_len=6, clip_stride=1, feature_dir=None, cfg=None, include_terminal=True,
-                 pixel_dir=None):
+                 pixel_dir=None, projection=None):
         self.episodes = episodes
         self.parts = ("vlm", "state") if cfg is None else cfg.parts
         self.clip_len = clip_len
@@ -371,6 +398,10 @@ class FormationClipDataset(Dataset):
             torch.load(feature_cache_path(ep, cfg, feature_dir), map_location="cpu", weights_only=True)
             for ep in episodes
         ]
+        if "grid" in self.parts:
+            # 32 KB per image: memory-mapped like the small images below.
+            self.features = [torch.load(feature_cache_path(ep, cfg, feature_dir, projection), map_location="cpu",
+                                        weights_only=True, mmap=True) for ep in episodes]
         # Memory-mapped, so all workers and runs on a node share one copy.
         self.pixels = None if "cnn" not in self.parts else [
             torch.load(pixel_cache_path(ep, pixel_dir), map_location="cpu", weights_only=True, mmap=True)
@@ -404,7 +435,7 @@ class FormationClipDataset(Dataset):
             row["formation_context"] = ep["formation_context"][frame_indices]
         if self.features is not None:
             row["vl_features"] = self.features[ep_index][selected]
-        elif "vlm" in self.parts:
+        elif "vlm" in self.parts or "grid" in self.parts:
             row.update(images=read_images(ep, frame_indices.tolist()), prompt=ep["prompt"])
         if self.pixels is not None:
             row["pixels"] = self.pixels[ep_index][selected]

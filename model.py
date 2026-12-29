@@ -10,7 +10,8 @@ from torch import nn
 from gat import GraphAttentionEncoder
 
 
-# What each critic sees. vlm: frozen SmolVLM features of image + instruction;
+# What each critic sees. vlm: SmolVLM's last token, one vector per image;
+# grid: SmolVLM's 8x8 image tokens, which keep where things are, read after the instruction;
 # cnn: a small CNN trained on the same images; state: robot states through the graph encoder.
 CRITIC_INPUTS = {
     "vlm_state": ("vlm", "state"),      # the original critic
@@ -18,7 +19,10 @@ CRITIC_INPUTS = {
     "cnn_state": ("cnn", "state"),
     "vlm_only": ("vlm",),
     "cnn_only": ("cnn",),
+    "grid_state": ("grid", "state"),
+    "grid_only": ("grid",),
 }
+VLM_PARTS = {"vlm", "grid"}             # these critics also see the instruction
 
 
 @dataclass
@@ -53,19 +57,32 @@ class ModelConfig:
     # The instruction text tells the VLM which task it is looking at. Critics without the
     # VLM get the task as a learned label instead; empty = no label.
     task_label_names: tuple = ()
+    # Image tokens per image, and how many numbers are kept of each one (see TokenReader).
+    grid_tokens: int = 64
+    grid_token_dim: int = 256
 
     @property
     def parts(self):
         return CRITIC_INPUTS[self.critic_inputs]
 
+    @property
+    def uses_vlm(self):
+        return bool(VLM_PARTS & set(self.parts))
 
-def smolvlm_inputs(processor, images, prompts, dtype=None):
+
+def smolvlm_inputs(processor, images, prompts, dtype=None, text_first=False):
     """CPU-only chat template, image resize/tiling and normalization for one batch.
     dtype casts pixels to the model dtype early (and the pixel mask to bool), cutting
-    the worker-to-GPU transfer ~3x; encode_inputs would cast them identically anyway."""
-    texts = [processor.apply_chat_template([
-        {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt}]}
-    ], add_generation_prompt=True) for prompt in prompts]
+    the worker-to-GPU transfer ~3x; encode_inputs would cast them identically anyway.
+    text_first puts the instruction before the image: tokens only see what comes before
+    them, so otherwise the image tokens would not know the instruction."""
+    texts = []
+    for prompt in prompts:
+        content = [{"type": "image"}, {"type": "text", "text": prompt}]
+        if text_first:
+            content.reverse()
+        texts.append(processor.apply_chat_template([{"role": "user", "content": content}],
+                                                   add_generation_prompt=True))
     # A nested image list denotes one image per example, rather than a multi-image example.
     inputs = dict(processor(text=texts, images=[[image] for image in images],
                             padding=True, return_tensors="pt"))
@@ -94,6 +111,7 @@ class SmolVLMBackbone(nn.Module):
         ).to(device)
         self.hidden_size = self.model.config.text_config.hidden_size
         self.frozen = cfg.backbone_mode == "frozen"
+        self.grid = "grid" in cfg.parts
         self.model.requires_grad_(cfg.backbone_mode == "full")
         if cfg.backbone_mode == "lora":
             from peft import LoraConfig, get_peft_model
@@ -114,10 +132,12 @@ class SmolVLMBackbone(nn.Module):
     @property
     def cpu_preprocessor(self):
         """Picklable CPU-side preprocessing, so DataLoader workers can run it."""
-        return partial(smolvlm_inputs, self.processor, dtype=next(self.model.parameters()).dtype)
+        return partial(smolvlm_inputs, self.processor, dtype=next(self.model.parameters()).dtype,
+                       text_first=self.grid)
 
     def encode_inputs(self, inputs):
-        """GPU part: move processed inputs to the model and pool the last real token."""
+        """GPU part: move processed inputs to the model and return the last real token
+        [images, width], or for grid critics all image tokens [images, 64, width]."""
         device = next(self.model.parameters()).device
         dtype = next(self.model.parameters()).dtype
         inputs = {
@@ -127,6 +147,10 @@ class SmolVLMBackbone(nn.Module):
         }
         with torch.no_grad() if self.frozen else nullcontext():
             output = self.model(**inputs, use_cache=False, return_dict=True)
+            if self.grid:
+                is_image = inputs["input_ids"] == self.model.config.image_token_id
+                tokens = output.last_hidden_state[is_image]
+                return tokens.reshape(len(is_image), self.cfg.grid_tokens, -1).float()
             # The final non-padding token attends to the image and all instruction tokens.
             positions = torch.arange(inputs["input_ids"].shape[1], device=device)
             last = (inputs["attention_mask"] * positions).amax(-1)
@@ -137,9 +161,24 @@ class SmolVLMBackbone(nn.Module):
         step = self.cfg.vl_batch_size
         return torch.cat([
             self.encode_inputs(smolvlm_inputs(self.processor, images[start:start + step],
-                                              prompts[start:start + step]))
+                                              prompts[start:start + step], text_first=self.grid))
             for start in range(0, len(images), step)
         ])
+
+
+def fit_token_projection(tokens, width):
+    """Mean and leading principal directions of image tokens [images, 64, 960]."""
+    x = tokens.flatten(0, 1).double()
+    mean = x.mean(0)
+    x = x - mean
+    variance, directions = torch.linalg.eigh(x.T @ x / len(x))     # smallest first
+    kept = float(variance[-width:].sum() / variance.sum())
+    return dict(mean=mean.float().cpu(), basis=directions[:, -width:].flip(1).float().cpu().contiguous(),
+                variance_kept=kept)
+
+
+def shorten_tokens(tokens, projection):
+    return (tokens.float() - projection["mean"]) @ projection["basis"]
 
 
 class SmallCNN(nn.Module):
@@ -159,6 +198,31 @@ class SmallCNN(nn.Module):
         b, t = pixels.shape[:2]
         images = pixels.flatten(0, 1).float() / 127.5 - 1.0
         return self.net(images).reshape(b, t, -1)
+
+
+class TokenReader(nn.Module):
+    """Read the 8x8 image tokens with attention: a learned query collects what matters
+    for the value from the 64 places, one vector per image.
+
+    Tokens arrive shortened from 960 to grid_token_dim numbers by a fixed projection
+    (principal components of training images); the full tokens would need over 100 GB."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.input = nn.Sequential(nn.LayerNorm(cfg.grid_token_dim),
+                                   nn.Linear(cfg.grid_token_dim, cfg.d_model), nn.Dropout(cfg.dropout))
+        self.place = nn.Parameter(0.02 * torch.randn(cfg.grid_tokens, cfg.d_model))
+        self.query = nn.Parameter(0.02 * torch.randn(1, 1, cfg.d_model))
+        self.layers = nn.TransformerEncoder(nn.TransformerEncoderLayer(
+            cfg.d_model, cfg.attention_heads, dim_feedforward=2 * cfg.d_model,
+            dropout=cfg.dropout, batch_first=True, norm_first=True), 2, enable_nested_tensor=False)
+
+    def forward(self, tokens):
+        """[batch, time, 64, grid_token_dim] -> [batch, time, d_model]"""
+        b, t = tokens.shape[:2]
+        x = self.input(tokens.flatten(0, 1)) + self.place
+        x = torch.cat((self.query.expand(b * t, -1, -1), x), dim=1)
+        return self.layers(x)[:, 0].reshape(b, t, -1)
 
 
 class MultimodalValueModel(nn.Module):
@@ -181,6 +245,11 @@ class MultimodalValueModel(nn.Module):
             self.register_buffer("task_target_std", torch.ones(len(cfg.task_names)))
         if "vlm" in cfg.parts:
             self.visual = nn.Sequential(nn.LayerNorm(cfg.vl_hidden_dim), nn.Linear(cfg.vl_hidden_dim, cfg.d_model))
+        if "grid" in cfg.parts:
+            self.token_reader = TokenReader(cfg)
+            # The projection used for the training features; saved with the critic.
+            self.register_buffer("token_mean", torch.zeros(cfg.vl_hidden_dim))
+            self.register_buffer("token_basis", torch.zeros(cfg.vl_hidden_dim, cfg.grid_token_dim))
         if "cnn" in cfg.parts:
             self.cnn = SmallCNN(cfg.d_model)
         if "state" in cfg.parts:
@@ -239,19 +308,27 @@ class MultimodalValueModel(nn.Module):
             return (targets - self.task_target_mean[ids]) / self.task_target_std[ids]
         return (targets - self.target_mean) / self.target_std
 
+    def shorten_tokens(self, tokens):
+        return shorten_tokens(tokens, dict(mean=self.token_mean, basis=self.token_basis))
+
     def vlm_features(self, batch):
         features = batch.get("vl_features")
         if features is None:
             b, t = batch["frame_mask"].shape
             images = [image for clip in batch["images"] for image in clip]
             prompts = [prompt for prompt in batch["prompt"] for _ in range(t)]
-            features = self.backbone(images, prompts).reshape(b, t, -1)
+            features = self.backbone(images, prompts)
+            if "grid" in self.cfg.parts:
+                features = self.shorten_tokens(features)
+            features = features.reshape(b, t, *features.shape[1:])
         return features.float()
 
     def forward(self, batch, return_normalized=False, return_outputs=False):
         encoded = []
         if "vlm" in self.cfg.parts:
             encoded.append(self.visual(self.vlm_features(batch)))
+        if "grid" in self.cfg.parts:
+            encoded.append(self.token_reader(self.vlm_features(batch)))
         if "cnn" in self.cfg.parts:
             encoded.append(self.cnn(batch["pixels"]))
         if "state" in self.cfg.parts:

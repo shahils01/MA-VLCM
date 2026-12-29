@@ -6,10 +6,12 @@ import unittest
 import torch
 
 from contract import DEFAULT_BIN_EDGES, OUTCOMES, RewardContract
-from data_utils import cache_pixels, collate_clips, FormationClipDataset, prepare_episode, read_episode
-from model import CRITIC_INPUTS, ModelConfig, MultimodalValueModel
+from data_utils import (cache_features, cache_pixels, collate_clips, feature_cache_path, FormationClipDataset,
+                        prepare_episode, read_episode)
+from model import (CRITIC_INPUTS, VLM_PARTS, ModelConfig, MultimodalValueModel, fit_token_projection,
+                   shorten_tokens, smolvlm_inputs)
 from test_multitask_value import fixture_episode
-from train_multitask import TASKS, parse_args
+from train_multitask import TASKS, manifest_partitions, parse_args
 
 torch.set_num_threads(1)
 
@@ -18,7 +20,7 @@ def config(name):
     parts = CRITIC_INPUTS[name]
     return ModelConfig(clip_len=4, critic_inputs=name, formation_context="state" in parts, head_type="outcome_time",
                        time_bin_edges=DEFAULT_BIN_EDGES, num_outcomes=len(OUTCOMES), progress_head=True,
-                       reward_contract=RewardContract().to_dict(), task_label_names=() if "vlm" in parts else TASKS)
+                       reward_contract=RewardContract().to_dict(), task_label_names=() if VLM_PARTS & set(parts) else TASKS)
 
 
 def random_batch():
@@ -27,7 +29,7 @@ def random_batch():
     return dict(robot_obs=torch.randn(b, t, n, 10), adj=torch.ones(b, t, n, n),
                 robot_mask=torch.ones(b, t, n, dtype=torch.bool), frame_mask=torch.ones(b, t, dtype=torch.bool),
                 times=torch.linspace(-.3, 0, t).repeat(b, 1), formation_context=torch.rand(b, t, 2),
-                vl_features=torch.randn(b, t, 960), pixels=torch.randint(0, 256, (b, t, 3, 96, 96), dtype=torch.uint8),
+                pixels=torch.randint(0, 256, (b, t, 3, 96, 96), dtype=torch.uint8),
                 task_domain=[TASKS[0], TASKS[1]] * 2)
 
 
@@ -36,13 +38,16 @@ class VlmAblationTests(unittest.TestCase):
         for name, parts in CRITIC_INPUTS.items():
             model = MultimodalValueModel(config(name), load_backbone=False).eval()
             batch = random_batch()
+            shape = (64, 256) if "grid" in parts else (960,)
+            batch["vl_features"] = torch.randn(4, 4, *shape)
             value = model(batch)
             for part, key in (("vlm", "vl_features"), ("cnn", "pixels"), ("state", "robot_obs"),
                               ("state", "formation_context")):
                 changed = dict(batch, **{key: batch[key].flip(0)})
-                self.assertEqual(not torch.equal(model(changed), value), part in parts, (name, key))
+                used = part in parts or (part == "vlm" and "grid" in parts)
+                self.assertEqual(not torch.equal(model(changed), value), used, (name, key))
             swapped = dict(batch, task_domain=batch["task_domain"][::-1])
-            self.assertEqual(not torch.equal(model(swapped), value), "vlm" not in parts, name)
+            self.assertEqual(not torch.equal(model(swapped), value), not VLM_PARTS & set(parts), name)
             model.train()
             model(batch, return_outputs=True)["logits"].square().mean().backward()
             unused = [k for k, p in model.named_parameters() if p.grad is None and "progress" not in k]
@@ -71,6 +76,60 @@ class VlmAblationTests(unittest.TestCase):
             self.assertEqual(batch["pixels"][:, :, 0, 0, 0].tolist(), [[0, 0, 0, 40], [0, 40, 80, 120]])
             self.assertNotIn("images", batch)
             self.assertNotIn("vl_features", batch)
+
+    def test_grid_tokens_are_shortened_once_and_line_up_with_the_clip(self):
+        basis = torch.randn(300, 960)                       # tokens that really have 300 directions
+        projection = fit_token_projection(torch.randn(40, 64, 300) @ basis, 256)
+        self.assertTrue(torch.allclose(projection["basis"].T @ projection["basis"], torch.eye(256), atol=1e-4))
+        self.assertTrue(0.5 < projection["variance_kept"] < 1.0)
+
+        class Encoder:
+            model = torch.zeros(1)
+            def eval(self):
+                pass
+            def __call__(self, images, prompts):            # red channel = 40 * step in the fixture
+                return torch.stack([torch.full((64, 960), im.getpixel((0, 0))[0] / 40) for im in images])
+
+        cfg = config("grid_only")
+        with tempfile.TemporaryDirectory() as root:
+            episode = prepare_episode(read_episode(*fixture_episode(root, 1, "goal_to_goal")), image_hz=10.)
+            cache_features([episode], Encoder(), cfg, Path(root) / "grid", projection=projection)
+            path = feature_cache_path(episode, cfg, Path(root) / "grid", projection)
+            self.assertTrue(path.exists())
+            self.assertNotEqual(path.name, feature_cache_path(episode, cfg, Path(root) / "grid").name)
+            data = FormationClipDataset([episode], 4, feature_dir=Path(root) / "grid", cfg=cfg, projection=projection)
+            features = collate_clips([data[1], data[3]])["vl_features"]
+            self.assertEqual(tuple(features.shape), (2, 4, 64, 256))
+            for row, steps in enumerate(([0, 0, 0, 1], [0, 1, 2, 3])):     # padded with frame 0
+                for t, step in enumerate(steps):
+                    expected = shorten_tokens(torch.full((64, 960), float(step)), projection)
+                    self.assertTrue(torch.allclose(features[row, t].float(), expected, atol=.05, rtol=.01))
+            model = MultimodalValueModel(cfg, load_backbone=False)
+            self.assertIn("token_basis", model.checkpoint_state())
+
+    def test_instruction_comes_first_only_for_grid_critics(self):
+        class Processor:
+            def apply_chat_template(self, messages, add_generation_prompt):
+                return "".join(part["type"] for part in messages[0]["content"])
+            def __call__(self, text, **_):
+                return dict(text=text)
+        self.assertEqual(smolvlm_inputs(Processor(), [0], ["p"])["text"], ["imagetext"])
+        self.assertEqual(smolvlm_inputs(Processor(), [0], ["p"], text_first=True)["text"], ["textimage"])
+
+    def test_new_episodes_get_their_own_split(self):
+        def episode(k, scenario):
+            return dict(identity=str(k), path=str(k), task_domain="goal_to_goal", scenario_id=scenario,
+                        stage="straight", num_agents=3, termination_reason="collision")
+        old = [episode(k, f"old{k}") for k in range(6)]
+        new = [episode(100 + k, f"new{k // 4}") for k in range(80)]      # four drivers per layout
+        manifest = dict(seed=42, validation_fraction=.1, test_fraction=.1,
+                        splits=dict(train=["0", "1", "2", "3"], validation=["4"], test=["5"]))
+        with self.assertRaises(ValueError):
+            manifest_partitions(old + new, manifest, 42, .1, .1)
+        split = manifest_partitions(old + new, manifest, 42, .1, .1, split_new=True)
+        self.assertEqual({k: len(v) for k, v in split.items()}, dict(train=4 + 64, validation=1 + 8, test=1 + 8))
+        layouts = [{ep["scenario_id"] for ep in refs} for refs in split.values()]
+        self.assertFalse(layouts[0] & layouts[1] or layouts[0] & layouts[2] or layouts[1] & layouts[2])
 
 
 if __name__ == "__main__":
