@@ -7,6 +7,10 @@ resume, and downloading results locally.
 For the current code map and an evidence-based plan for data, loss and training
 experiments, see [README_TRAINING_IMPROVEMENTS.md](README_TRAINING_IMPROVEMENTS.md).
 
+For **all critic ablations in order** (contract, outcome-time head, VLM and image-grid
+ablations, crossing data; what worked and what did not), see
+[README_CRITIC_ABLATIONS.md](README_CRITIC_ABLATIONS.md).
+
 For **joint shared-head versus task-head ablations on 3–6 and 3/5 agents**, with
 per-task return normalization and a four-A100 parallel Palmetto launcher, see
 [README_JOINT_HEAD_ABLATION.md](README_JOINT_HEAD_ABLATION.md).
