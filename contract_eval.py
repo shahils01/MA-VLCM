@@ -63,6 +63,40 @@ def _regression(pred, target):
                 count=int(len(pred)))
 
 
+def paired_instruction_test(rows):
+    """Does the critic use the instruction? The `avoid` and `wrong_goals` drivers of a layout move
+    identically to the same goals, but only for `avoid` are these the goals the text names.
+    Counts how often, at the same time, the critic values the right episode higher (ties: half).
+
+    A critic that ignores the text gets 50% on `swapped` and `unseen`, where the images are equal
+    too. Pairs count equally within a layout, layouts count equally; se is over layouts.
+    Early and late are the first and last third of the motion: at the start no critic can know."""
+    pairs = {}
+    for r in rows:
+        if r.get("stage") in ("avoid", "wrong_goals") and r.get("layout") is not None:
+            driven_to = r["assignment"] if r["stage"] == "avoid" else {"A": "B", "B": "A"}[r["assignment"]]
+            pairs.setdefault((r["subset"], r["layout"], driven_to), {}).setdefault(r["stage"], {})[r["anchor"]] = \
+                r["predicted_value"]
+    scores = {}
+    for (subset, layout, _), pair in pairs.items():
+        if len(pair) < 2:
+            continue
+        shared = sorted(pair["avoid"].keys() & pair["wrong_goals"].keys())
+        gap = np.array([pair["avoid"][t] - pair["wrong_goals"][t] for t in shared])
+        wins = np.where(np.abs(gap) < 1e-6, .5, gap > 0)
+        third = max(1, len(shared) // 3)
+        for part, values in (("all", wins), ("early", wins[:third]), ("late", wins[-third:])):
+            scores.setdefault(subset, {}).setdefault(part, {}).setdefault(layout, []).append(values.mean())
+    result = {}
+    for subset, parts in scores.items():
+        for part, layouts in parts.items():
+            means = np.array([np.mean(v) for v in layouts.values()])
+            result.setdefault(subset, {})[part] = dict(
+                accuracy=float(means.mean()), layouts=len(means),
+                se=float(means.std(ddof=1) / np.sqrt(len(means))) if len(means) > 1 else None)
+    return result
+
+
 def outcome_metrics(rows):
     complete = [r for r in rows if r["event"] >= 0]
     result = dict(rows=len(rows), episodes=len({r["episode"] for r in rows}),
@@ -124,13 +158,18 @@ def evaluate_outcome(model, dataset, batch_size, device, output_dir, split_name,
             return None
     rows.sort(key=lambda r: (r["episode"], r["anchor"]))
     with (output_dir / f"{split_name}_predictions.csv").open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+        writer = csv.DictWriter(f, fieldnames=dict.fromkeys(key for row in rows for key in row))
         writer.writeheader()
         writer.writerows(rows)
     metrics = outcome_metrics(rows)
     for key in ("task_domain", "num_agents", "stage", "noise", "termination_reason"):
         metrics[f"by_{key}"] = {str(v): outcome_metrics([r for r in rows if r[key] == v])
                                 for v in sorted({r[key] for r in rows}, key=str)}
+    colored = [r for r in rows if r.get("subset")]
+    if colored:
+        metrics["by_subset"] = {s: outcome_metrics([r for r in colored if r["subset"] == s])
+                                for s in sorted({r["subset"] for r in colored})}
+        metrics["paired_instruction"] = paired_instruction_test(colored)
     metrics["by_task"] = metrics.pop("by_task_domain")
     for task, result in metrics["by_task"].items():
         selected = [r for r in rows if r["task_domain"] == task]

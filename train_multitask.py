@@ -18,7 +18,7 @@ from accelerate.utils import broadcast_object_list, set_seed
 from data_utils import (FormationClipDataset, cache_features, cache_pixels, collate_clips,
                         discover_episodes, feature_cache_path, fit_grid_projection, prepare_episode,
                         read_episode, save_tensor_file, split_episodes, training_statistics,
-                        episode_path_key)
+                        episode_path_key, ROBOT_COLORS, ROBOT_STATE_DIMS)
 from model import CRITIC_INPUTS, VLM_PARTS, ModelConfig, MultimodalValueModel, SmolVLMBackbone
 from train import evaluate_test
 from contract import DEFAULT_BIN_EDGES, OUTCOMES, RewardContract, hazard_nll
@@ -28,6 +28,7 @@ TASKS = ("formation_control", "goal_to_goal")
 EXPERIMENTS = {
     "joint": TASKS,
     "formation_only": ("formation_control",),
+    "navigation_only": ("goal_to_goal",),
     "joint_without_obstacles": TASKS,
     "joint_with_obstacles": TASKS,
 }
@@ -128,6 +129,24 @@ def manifest_partitions(episodes, manifest, seed, validation_fraction, test_frac
         if key in scenarios and scenarios[key] != name:
             raise ValueError("Split manifest puts the same scenario in different partitions")
         scenarios[key] = name
+        result[name].append(ep)
+    return result
+
+
+def dataset_partitions(episodes, listed):
+    """Use the splits.json written with a dataset. It may list more test sets, such as test_unseen."""
+    assignment = {}
+    for name, paths in listed.items():
+        for path in paths:
+            if assignment.setdefault(episode_path_key(path), name) != name:
+                raise ValueError(f"{path} is in two splits")
+    result, layouts = {name: [] for name in listed}, {}
+    for ep in episodes:
+        name = assignment.get(episode_path_key(ep["path"]))
+        if name is None:
+            raise ValueError(f"Episode missing from the dataset's splits: {ep['path']}")
+        if layouts.setdefault(ep.get("layout", ep["scenario_id"]), name) != name:
+            raise ValueError(f"The layout of {ep['path']} is in two splits")
         result[name].append(ep)
     return result
 
@@ -241,11 +260,15 @@ def train_epoch(model, loader, optimizer, accelerator):
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--formation-dataset", required=True)
+    p.add_argument("--formation-dataset")
     p.add_argument("--gotogoal-dataset")
     p.add_argument("--experiment", choices=["legacy"] + list(EXPERIMENTS), default="legacy")
     p.add_argument("--num-agents", nargs="+", type=int)
     p.add_argument("--split-manifest", default="", help="Reuse a superset's episode splits, including for the 3/5-agent subset")
+    p.add_argument("--dataset-splits", action="store_true", help="navigation_only: use the splits.json in the go-to-goal dataset")
+    p.add_argument("--robot-state", choices=tuple(ROBOT_STATE_DIMS), default="full",
+                   help="color: hide each robot's goal numbers from the critic and add its colour; color_and_goal: only add its colour")
+    p.add_argument("--parked-stride", type=int, default=1, help="Use every N-th clip while all robots stand still; 1 uses all")
     p.add_argument("--split-new-episodes", action="store_true", help="Split episodes the manifest does not list, instead of failing")
     p.add_argument("--cache-only", action="store_true", help="Build frozen features and split manifest, then exit before critic training")
     p.add_argument("--cache-shard", nargs=2, type=int, default=(0, 1), metavar=("K", "N"),
@@ -317,9 +340,15 @@ def parse_args(argv=None):
     if a.experiment == "legacy" and not a.init_checkpoint:
         p.error("Legacy mode requires --init-checkpoint; select --experiment for a fresh 0.5B experiment")
     if "goal_to_goal" in a.evaluation_tasks and not a.gotogoal_dataset:
-        p.error("Joint experiments require --gotogoal-dataset")
+        p.error("Navigation and joint experiments require --gotogoal-dataset")
+    if "formation_control" in a.evaluation_tasks and not a.formation_dataset:
+        p.error("Formation and joint experiments require --formation-dataset")
+    if a.experiment != "navigation_only" and (a.dataset_splits or a.robot_state != "full"):
+        p.error("--dataset-splits and --robot-state belong to the coloured navigation data: use --experiment navigation_only")
+    if a.dataset_splits and a.split_manifest:
+        p.error("Use --dataset-splits or --split-manifest, not both")
     if a.num_agents is None and a.experiment != "legacy":
-        a.num_agents = [3,4,5,6] if a.experiment == "joint" else [3,5]
+        a.num_agents = [3,4,5,6] if a.experiment in ("joint", "navigation_only") else [3,5]
     if a.num_agents and any(n < 1 for n in a.num_agents):
         p.error("Agent counts must be positive")
     a.navigation_condition = {"joint_without_obstacles":"without_obstacles", "joint_with_obstacles":"with_obstacles"}.get(a.experiment,"all")
@@ -355,7 +384,7 @@ def parse_args(argv=None):
             setattr(a,key,legacy if a.experiment == "legacy" else 0)
         if getattr(a,key)<0:
             p.error("Expected episode counts must be nonnegative")
-    if min(a.epochs, a.batch_size, a.grad_accum_steps, a.clip_stride, a.checkpoint_every) < 1 or a.num_workers < 0 or a.patience < 0:
+    if min(a.epochs, a.batch_size, a.grad_accum_steps, a.clip_stride, a.checkpoint_every, a.parked_stride) < 1 or a.num_workers < 0 or a.patience < 0:
         p.error("Invalid epoch, batch, worker, patience or checkpoint settings")
     if not 0 < a.gamma <= 1 or min(a.validation_fraction, a.test_fraction) <= 0 or a.validation_fraction+a.test_fraction >= 1:
         p.error("Use gamma in (0,1] and positive held-out fractions summing below one")
@@ -437,11 +466,11 @@ def main():
             num_outcomes=len(OUTCOMES) if outcome_time else 0,
             progress_head=outcome_time and a.progress_loss_weight > 0,
             reward_contract=contract.to_dict() if outcome_time else None,
-            critic_inputs=a.critic_inputs,
+            critic_inputs=a.critic_inputs, robot_state=a.robot_state, robot_obs_dim=ROBOT_STATE_DIMS[a.robot_state],
             task_label_names=() if VLM_PARTS & set(CRITIC_INPUTS[a.critic_inputs]) else tuple(tasks))
     if a.resume and (cfg.value_head_mode != a.value_head_mode or bool(cfg.task_names) != a.task_normalization
                      or cfg.formation_context != a.formation_context or cfg.head_type != a.head_type
-                     or cfg.critic_inputs != a.critic_inputs):
+                     or cfg.critic_inputs != a.critic_inputs or cfg.robot_state != a.robot_state):
         raise ValueError("Resume requires the original head, normalization and context flags")
     a.dataset = a.formation_dataset
     a.additional_datasets = [a.gotogoal_dataset] if "goal_to_goal" in tasks else []
@@ -470,11 +499,13 @@ def main():
             # Timeouts have no return target but are censored observations for hazard heads.
             if ep["complete"] or outcome_time:
                 episodes.append(prepare_episode(ep,a.gamma,"control",a.image_hz,a.discount_reference_hz,
-                                                contract=contract,target=a.target))
+                                                contract=contract,target=a.target,state=cfg.robot_state))
             else:
                 excluded[task] += 1
     if initial:
         partitions = joint_splits(episodes,initial["run"],a.split_seed,a.validation_fraction,a.test_fraction)
+    elif a.dataset_splits:
+        partitions = dataset_partitions(episodes,json.loads((Path(a.gotogoal_dataset)/"splits.json").read_text()))
     elif a.split_manifest:
         partitions = manifest_partitions(episodes,json.loads(Path(a.split_manifest).read_text()),
                                           a.split_seed,a.validation_fraction,a.test_fraction,a.split_new_episodes)
@@ -513,14 +544,17 @@ def main():
         task_stats[task] = dict(target_mean=stats["target_mean"].item(),target_std=stats["target_std"].item())
     signature = hashlib.sha256(json.dumps(dict(
         init_sha256=hashlib.sha256(Path(a.init_checkpoint).read_bytes()).hexdigest() if initial else None,
-        model_config=asdict(cfg), experiment=a.experiment, num_agents=a.num_agents,
+        # Left out when unused, so that runs from before these options can still be resumed.
+        model_config={key:value for key,value in asdict(cfg).items() if (key,value) != ("robot_state","full")},
+        **({"parked_stride":a.parked_stride} if a.parked_stride > 1 else {}),
+        experiment=a.experiment, num_agents=a.num_agents,
         navigation_condition=a.navigation_condition, gamma=a.gamma,
         image_hz=a.image_hz,clip_stride=a.clip_stride,seed=a.seed,training_tasks=a.training_tasks,
         discount_reference_hz=a.discount_reference_hz,
         balance_agent_counts=a.balance_agent_counts, target=a.target, head_type=a.head_type,
         reward_contract=contract.to_dict(),
         splits={name:[ep["identity"] for ep in refs] for name,refs in splits.items()}),sort_keys=True).encode()).hexdigest()
-    used = {name:refs for name,refs in splits.items() if name!="test" or not a.skip_test}
+    used = {name:refs for name,refs in splits.items() if not (a.skip_test and name.startswith("test"))}
     feature_dir, pixel_dir = cache/"features", cache/"pixels"
     projection, encoder = None, None
     if "grid" in cfg.parts:
@@ -566,7 +600,7 @@ def main():
         return
     datasets = {name:JointClipDataset(refs,cfg.clip_len,a.clip_stride,feature_dir,cfg,
                     include_terminal=False,pixel_dir=pixel_dir,projection=projection,task_statistics=task_stats,
-                    balance_agent_counts=a.balance_agent_counts) for name,refs in used.items()}
+                    balance_agent_counts=a.balance_agent_counts,parked_stride=a.parked_stride) for name,refs in used.items()}
     generator = torch.Generator()
     sampler = (WeightedRandomSampler(datasets["train"].sample_weights,len(datasets["train"]),replacement=True,generator=generator)
                if len(a.training_tasks)>1 or a.balance_agent_counts else None)
@@ -585,6 +619,9 @@ def main():
     else:
         for key,value in joint_stats.items():
             getattr(model,key).copy_(value)
+        if cfg.robot_state != "full":           # colours stay 0 or 1
+            model.obs_mean[-len(ROBOT_COLORS):] = 0
+            model.obs_std[-len(ROBOT_COLORS):] = 1
         if projection:
             model.token_mean.copy_(projection["mean"])
             model.token_basis.copy_(projection["basis"])
@@ -703,7 +740,9 @@ def main():
             if outcome_time:
                 accelerator.print(f"Epoch {epoch+1}: validation macro NLL {score:.5f}; " + "; ".join(
                     f"{task} value MAE={(validation['by_task'][task]['value'] or {}).get('mae',float('nan')):.4f} "
-                    f"P(success) AUROC={validation['by_task'][task].get('success_auroc')}" for task in tasks))
+                    f"P(success) AUROC={validation['by_task'][task].get('success_auroc')}" for task in tasks) +
+                    "".join(f"; right instruction preferred, {subset}: {parts['all']['accuracy']:.1%}"
+                            for subset,parts in validation.get("paired_instruction",{}).items()))
             else:
                 accelerator.print(f"Epoch {epoch+1}: validation macro NMSE {score:.5f}; " +
                     "; ".join(f"{task} MAE={validation['by_task'][task]['mae']:.4f}" for task in tasks))
@@ -719,6 +758,9 @@ def main():
                     else:
                         flat={key:result.get(key) for key in ("mse","mae","r2","success_auroc","contract_return_spearman")}
                     log.update({f"validation/{task}/{key}":value for key,value in flat.items() if value is not None})
+                log.update({f"validation/paired_instruction/{subset}_{part}":result["accuracy"]
+                            for subset,parts in validation.get("paired_instruction",{}).items()
+                            for part,result in parts.items()})
                 accelerator.log(log,step=epoch+1)
             checkpoint=dict(epoch=epoch+1,model_config=asdict(cfg),
                 model_state=accelerator.unwrap_model(model).checkpoint_state(),
@@ -738,6 +780,9 @@ def main():
     final_validation=evaluate("validation","best_validation")
     if not a.skip_test:
         after_test=evaluate("test","after_test")
+        for name in used:                       # further test sets, such as unseen colour pairs
+            if name.startswith("test") and name!="test":
+                evaluate(name,f"after_{name}")
         unwrapped.load_state_dict(initial_model_state,strict=True)
         before_test=evaluate("test","before_test")
         if accelerator.is_main_process:

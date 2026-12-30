@@ -54,6 +54,7 @@ class ModelConfig:
     progress_head: bool = False
     reward_contract: dict = None
     critic_inputs: str = "vlm_state"
+    robot_state: str = "full"          # data_utils.ROBOT_STATE_DIMS: goal numbers hidden or not, robot colour
     # The instruction text tells the VLM which task it is looking at. Critics without the
     # VLM get the task as a learned label instead; empty = no label.
     task_label_names: tuple = ()

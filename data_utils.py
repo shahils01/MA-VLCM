@@ -22,6 +22,13 @@ OBSERVATION_NAMES = (
     "relative_goal_x", "relative_goal_y", "distance_to_goal", "nearest_robot_distance",
 )
 INDEX_VERSION = 8
+# Coloured go-to-goal data: which robot is "the red robot" is a state, which goal is its own is not.
+ROBOT_COLORS = ("red", "blue", "green", "purple", "cyan", "black")
+GOAL_COLUMNS = (6, 7, 8)                # relative_goal_x, relative_goal_y, distance_to_goal
+# What the critic knows about each robot. Its goal's colour is never given.
+#   full: the 10 numbers above; color: goal numbers hidden, robot colour added;
+#   color_and_goal: nothing hidden, robot colour added (the upper limit)
+ROBOT_STATE_DIMS = {"full": 10, "color": 7 + 6, "color_and_goal": 10 + 6}
 CONTRACT_KEYS = ("tau", "event", "contract_return", "progress", "potential")
 
 
@@ -182,10 +189,28 @@ def read_episode(path, summary_path, cache_dir=None):
         "bounds": bounds,
         "collision_frames": int(summary.get("collision_frames", 0)), "image_size": image_size,
     }
+    if "subset" in summary:              # coloured go-to-goal data
+        episode.update({key: summary[key] for key in ("layout", "subset", "assignment")},
+                       robot_colors=[agent["color"] for agent in first["agents"]])
     if cache is not None:
         cache.parent.mkdir(parents=True, exist_ok=True)
         save_tensor_file(episode, cache)
     return episode
+
+
+def robot_state(episode, kind="full"):
+    """Robot observations [frames, robots, ROBOT_STATE_DIMS[kind]]."""
+    obs = episode["robot_obs"]
+    if kind == "full":
+        return obs
+    if episode.get("robot_colors") is None:
+        raise ValueError(f"No recorded robot colours in {episode['path']}")
+    if kind == "color":
+        obs = obs[..., [i for i in range(obs.shape[-1]) if i not in GOAL_COLUMNS]]
+    elif kind != "color_and_goal":
+        raise ValueError(f"Unknown robot state {kind!r}")
+    colors = torch.eye(len(ROBOT_COLORS))[[ROBOT_COLORS.index(c) for c in episode["robot_colors"]]]
+    return torch.cat((obs, colors.expand(len(obs), -1, -1)), dim=-1)
 
 
 def frame_indices(episode, image_hz=5.0):
@@ -229,12 +254,13 @@ def discounted_returns(episode, gamma=0.99, source="sampled", indices=None):
 
 
 def prepare_episode(episode, gamma=0.99, source="sampled", image_hz=5.0, discount_reference_hz=0.,
-                    contract=None, target="native"):
+                    contract=None, target="native", state="full"):
     """Native targets need a complete episode; contract labels also cover timeouts (censored)."""
     # gamma is defined at the reference rate. Never invent missing control rewards.
     control_gamma = gamma ** (discount_reference_hz / episode["control_hz"]) if discount_reference_hz else gamma
     indices = frame_indices(episode, image_hz)
-    prepared = dict(episode, selected_indices=indices, control_gamma=control_gamma)
+    prepared = dict(episode, selected_indices=indices, control_gamma=control_gamma,
+                    robot_obs=robot_state(episode, state))
     if contract is not None:
         from contract import episode_labels
         prepared.update(episode_labels(episode, indices, contract))
@@ -385,14 +411,31 @@ def cache_pixels(episodes, cache_dir, num_workers=0):
     return len(missing)
 
 
+def moving_anchors(episode, clip_len, parked_stride):
+    """Clip ends to use: all of them, but only every parked_stride-th while no robot has
+    moved during the whole clip. Clips cut short by the episode start are always used."""
+    poses = episode["robot_obs"][episode["selected_indices"]][..., :4].flatten(1)
+    moved = torch.cat((torch.ones(1, dtype=torch.bool), (poses[1:] - poses[:-1]).abs().amax(1) > 1e-6)).tolist()
+    anchors, still, parked = [], 0, 0
+    for anchor, moves in enumerate(moved):
+        still = 0 if moves else still + 1
+        parked = parked + 1 if still >= clip_len - 1 else 0
+        if parked == 0 or (parked - 1) % parked_stride == 0:
+            anchors.append(anchor)
+    return anchors
+
+
 class FormationClipDataset(Dataset):
     def __init__(self, episodes, clip_len=6, clip_stride=1, feature_dir=None, cfg=None, include_terminal=True,
-                 pixel_dir=None, projection=None):
+                 pixel_dir=None, projection=None, parked_stride=1):
         self.episodes = episodes
         self.parts = ("vlm", "state") if cfg is None else cfg.parts
         self.clip_len = clip_len
         self.samples = [(i, anchor) for i, ep in enumerate(episodes)
                         for anchor in range(0, len(ep["selected_indices"]) - int(not include_terminal and ep["complete"]), clip_stride)]
+        if parked_stride > 1:
+            kept = [set(moving_anchors(ep, clip_len, parked_stride)) for ep in episodes]
+            self.samples = [(i, anchor) for i, anchor in self.samples if anchor in kept[i]]
         self.features = None if feature_dir is None or "vlm" not in self.parts else [
             # Keep cached fp16 features compact in CPU RAM and in transfers.
             torch.load(feature_cache_path(ep, cfg, feature_dir), map_location="cpu", weights_only=True)
@@ -429,7 +472,8 @@ class FormationClipDataset(Dataset):
                          "num_agents": ep["num_agents"], "success": ep["success"],
                          "task_domain": ep.get("task_domain", "formation_control"),
                          "noise": ep.get("noise", "unspecified"),
-                         "termination_reason": ep["termination_reason"]},
+                         "termination_reason": ep["termination_reason"],
+                         **{key: ep[key] for key in ("layout", "subset", "assignment") if key in ep}},
         }
         if "formation_context" in ep:
             row["formation_context"] = ep["formation_context"][frame_indices]
