@@ -55,6 +55,8 @@ class ModelConfig:
     reward_contract: dict = None
     critic_inputs: str = "vlm_state"
     robot_state: str = "full"          # data_utils.ROBOT_STATE_DIMS: goal numbers hidden or not, robot colour
+    vlm_adapter: str = ""              # LoRA adapter (train_lora_grounding.py) added to the frozen VLM
+    vlm_adapter_sha256: str = ""
     # The instruction text tells the VLM which task it is looking at. Critics without the
     # VLM get the task as a learned label instead; empty = no label.
     task_label_names: tuple = ()
@@ -112,6 +114,11 @@ class SmolVLMBackbone(nn.Module):
         ).to(device)
         self.hidden_size = self.model.config.text_config.hidden_size
         self.frozen = cfg.backbone_mode == "frozen"
+        if cfg.vlm_adapter:
+            from lora import adapter_digest, merge_adapter
+            if adapter_digest(cfg.vlm_adapter) != cfg.vlm_adapter_sha256:
+                raise ValueError(f"{cfg.vlm_adapter} is not the adapter this critic was trained with")
+            merge_adapter(self.model, cfg.vlm_adapter)
         self.grid = "grid" in cfg.parts
         self.model.requires_grad_(cfg.backbone_mode == "full")
         if cfg.backbone_mode == "lora":

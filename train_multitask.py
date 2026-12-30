@@ -20,6 +20,7 @@ from data_utils import (FormationClipDataset, cache_features, cache_pixels, coll
                         read_episode, save_tensor_file, split_episodes, training_statistics,
                         episode_path_key, ROBOT_COLORS, ROBOT_STATE_DIMS)
 from model import CRITIC_INPUTS, VLM_PARTS, ModelConfig, MultimodalValueModel, SmolVLMBackbone
+from lora import adapter_digest
 from train import evaluate_test
 from contract import DEFAULT_BIN_EDGES, OUTCOMES, RewardContract, hazard_nll
 from contract_eval import evaluate_outcome
@@ -268,6 +269,7 @@ def parse_args(argv=None):
     p.add_argument("--dataset-splits", action="store_true", help="navigation_only: use the splits.json in the go-to-goal dataset")
     p.add_argument("--robot-state", choices=tuple(ROBOT_STATE_DIMS), default="full",
                    help="color: hide each robot's goal numbers from the critic and add its colour; color_and_goal: only add its colour")
+    p.add_argument("--vlm-adapter", default="", help="LoRA adapter.pt from train_lora_grounding.py; use a --cache-dir of its own")
     p.add_argument("--parked-stride", type=int, default=1, help="Use every N-th clip while all robots stand still; 1 uses all")
     p.add_argument("--split-new-episodes", action="store_true", help="Split episodes the manifest does not list, instead of failing")
     p.add_argument("--cache-only", action="store_true", help="Build frozen features and split manifest, then exit before critic training")
@@ -345,6 +347,8 @@ def parse_args(argv=None):
         p.error("Formation and joint experiments require --formation-dataset")
     if a.experiment != "navigation_only" and (a.dataset_splits or a.robot_state != "full"):
         p.error("--dataset-splits and --robot-state belong to the coloured navigation data: use --experiment navigation_only")
+    if a.vlm_adapter and not VLM_PARTS & set(CRITIC_INPUTS[a.critic_inputs]):
+        p.error("--vlm-adapter needs a critic that uses the VLM")
     if a.dataset_splits and a.split_manifest:
         p.error("Use --dataset-splits or --split-manifest, not both")
     if a.num_agents is None and a.experiment != "legacy":
@@ -467,10 +471,13 @@ def main():
             progress_head=outcome_time and a.progress_loss_weight > 0,
             reward_contract=contract.to_dict() if outcome_time else None,
             critic_inputs=a.critic_inputs, robot_state=a.robot_state, robot_obs_dim=ROBOT_STATE_DIMS[a.robot_state],
+            vlm_adapter=str(Path(a.vlm_adapter).resolve()) if a.vlm_adapter else "",
+            vlm_adapter_sha256=adapter_digest(a.vlm_adapter) if a.vlm_adapter else "",
             task_label_names=() if VLM_PARTS & set(CRITIC_INPUTS[a.critic_inputs]) else tuple(tasks))
     if a.resume and (cfg.value_head_mode != a.value_head_mode or bool(cfg.task_names) != a.task_normalization
                      or cfg.formation_context != a.formation_context or cfg.head_type != a.head_type
-                     or cfg.critic_inputs != a.critic_inputs or cfg.robot_state != a.robot_state):
+                     or cfg.critic_inputs != a.critic_inputs or cfg.robot_state != a.robot_state
+                     or cfg.vlm_adapter_sha256 != (adapter_digest(a.vlm_adapter) if a.vlm_adapter else "")):
         raise ValueError("Resume requires the original head, normalization and context flags")
     a.dataset = a.formation_dataset
     a.additional_datasets = [a.gotogoal_dataset] if "goal_to_goal" in tasks else []
@@ -545,7 +552,8 @@ def main():
     signature = hashlib.sha256(json.dumps(dict(
         init_sha256=hashlib.sha256(Path(a.init_checkpoint).read_bytes()).hexdigest() if initial else None,
         # Left out when unused, so that runs from before these options can still be resumed.
-        model_config={key:value for key,value in asdict(cfg).items() if (key,value) != ("robot_state","full")},
+        model_config={key:value for key,value in asdict(cfg).items() 
+                      if [key,value] not in (["robot_state","full"],["vlm_adapter",""],["vlm_adapter_sha256",""])},
         **({"parked_stride":a.parked_stride} if a.parked_stride > 1 else {}),
         experiment=a.experiment, num_agents=a.num_agents,
         navigation_condition=a.navigation_condition, gamma=a.gamma,

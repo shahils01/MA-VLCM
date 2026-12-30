@@ -45,6 +45,9 @@ common=(--experiment navigation_only --num-agents 3 4 5 6
   --gamma .99 --discount-reference-hz 20 --mixed-precision bf16
   --batch-size 1024 --grad-accum-steps 4 --lr .0001 --epochs "${EPOCHS:-60}" --patience "${PATIENCE:-10}" --checkpoint-every 100)
 
+# A LoRA adapter from train_lora_grounding.py: only for CASES="grid_state", with its own CACHE_DIR.
+if [[ -n "${ADAPTER:-}" ]]; then common+=(--vlm-adapter "$ADAPTER"); fi
+
 if [[ "$STAGE" == cache ]]; then
   # The array tasks share the episodes; finished ones are skipped after a requeue.
   shard="${SLURM_ARRAY_TASK_ID:?}" shards="${SLURM_ARRAY_TASK_COUNT:?}"
@@ -77,7 +80,7 @@ if [[ "$STAGE" == summary ]]; then
 fi
 
 case_name="${cases[${SLURM_ARRAY_TASK_ID:?}]}"
-inputs="$case_name" state=color
+inputs="$case_name" state=color label="${LABEL:-}$case_name"
 if [[ "$case_name" == state_goal ]]; then inputs=state_only state=color_and_goal; fi
 pids=()
 trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
@@ -92,7 +95,7 @@ for seed in "${seeds[@]}"; do
   python train_multitask.py "${common[@]}" --critic-inputs "$inputs" --robot-state "$state" --seed "$seed" \
     --require-cuda --expected-visible-gpus 1 --num-workers 4 --output-dir "$output" \
     --wandb --wandb-project "$WANDB_PROJECT" --wandb-entity "$WANDB_ENTITY" \
-    --wandb-group "$case_name" --wandb-run-name "$case_name-seed$seed" "${resume[@]}" \
+    --wandb-group "$label" --wandb-run-name "$label-seed$seed" "${resume[@]}" \
     > "$RUN_ROOT/logs/$case_name-seed$seed.out" 2> "$RUN_ROOT/logs/$case_name-seed$seed.err" &
   pids+=("$!")
 done

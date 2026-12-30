@@ -314,6 +314,8 @@ def feature_cache_path(episode, cfg, cache_dir, projection=None):
     identity = [1, episode["identity"], episode["prompt"], cfg.model_id, cfg.model_revision, cfg.vl_dtype, cfg.image_size, episode["selected_indices"]]
     if projection is not None:           # shortened 8x8 tokens instead of the last token
         identity += ["grid", projection_digest(projection)]
+    if getattr(cfg, "vlm_adapter_sha256", ""):
+        identity += ["adapter", cfg.vlm_adapter_sha256]
     key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     return Path(cache_dir) / f"{key}.pt"
 
