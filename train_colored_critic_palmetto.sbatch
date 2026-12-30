@@ -3,15 +3,14 @@
 #SBATCH --partition=work1
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=16
-#SBATCH --gpus-per-node=a100:1
-#SBATCH --mem=120G
-#SBATCH --time=12:00:00
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=80G
+#SBATCH --time=06:00:00
 #SBATCH --output=logs/%x-%A_%a.out
 #SBATCH --error=logs/%x-%A_%a.err
 
 # Coloured navigation: which goal is a robot's own is only in the image and the instruction.
-# Five critics, three seeds each; "goals hidden" also adds each robot's own colour:
+# Five critics, two seeds each; "goals hidden" also adds each robot's own colour:
 #   0 state_only    robot states, goals hidden          (cannot know: 50% in the paired test)
 #   1 state_goal    robot states with the goal numbers  (upper limit)
 #   2 cnn_state     small CNN + states, goals hidden    (sees the image, cannot read)
@@ -32,7 +31,7 @@ export WANDB_ENTITY="${WANDB_ENTITY:-i2rLAB}" WANDB_PROJECT="${WANDB_PROJECT:-ma
 
 SCRATCH_ROOT="${SCRATCH_ROOT:-/scratch/$USER/ma_vlcm}"
 CACHE_DIR="${CACHE_DIR:-$SCRATCH_ROOT/cache_colored}"     # its own token projection, fitted on coloured images
-read -r -a seeds <<< "${SEEDS:-42 43 44}"
+read -r -a seeds <<< "${SEEDS:-42 43}"
 read -r -a cases <<< "${CASES:-state_only state_goal cnn_state vlm_state grid_state}"
 mkdir -p "$RUN_ROOT/logs"
 
@@ -69,7 +68,7 @@ if [[ "$STAGE" == cache ]]; then
       if [[ ! -f "$projection" ]]; then echo "No token projection after 2 h" >&2; exit 1; fi
     fi
     python train_multitask.py "${common[@]}" --critic-inputs "$case_name" --robot-state color --cache-only \
-      --require-cuda --cache-shard "$shard" "$shards" --num-workers 14 \
+      --require-cuda --cache-shard "$shard" "$shards" --num-workers "$((SLURM_CPUS_PER_TASK - 1))" \
       --output-dir "$RUN_ROOT/cache_build/${case_name}_${shard}_$SLURM_JOB_ID"
   done
   exit
@@ -93,7 +92,7 @@ for seed in "${seeds[@]}"; do
   done
   echo "$case_name seed $seed -> $output"
   python train_multitask.py "${common[@]}" --critic-inputs "$inputs" --robot-state "$state" --seed "$seed" \
-    --require-cuda --expected-visible-gpus 1 --num-workers 4 --output-dir "$output" \
+    --require-cuda --expected-visible-gpus 1 --num-workers 3 --output-dir "$output" \
     --wandb --wandb-project "$WANDB_PROJECT" --wandb-entity "$WANDB_ENTITY" \
     --wandb-group "$label" --wandb-run-name "$label-seed$seed" "${resume[@]}" \
     > "$RUN_ROOT/logs/$case_name-seed$seed.out" 2> "$RUN_ROOT/logs/$case_name-seed$seed.err" &
