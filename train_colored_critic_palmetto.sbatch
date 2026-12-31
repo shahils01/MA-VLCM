@@ -28,6 +28,7 @@ source activate "${CONDA_ENV:-internvl}"
 set -u
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false
 export WANDB_ENTITY="${WANDB_ENTITY:-i2rLAB}" WANDB_PROJECT="${WANDB_PROJECT:-ma-vlcm-colored-critic}"
+export WANDB_INIT_TIMEOUT="${WANDB_INIT_TIMEOUT:-900}"   # a slow W&B answer must not end the run (default 90 s)
 
 SCRATCH_ROOT="${SCRATCH_ROOT:-/scratch/$USER/ma_vlcm}"
 CACHE_DIR="${CACHE_DIR:-$SCRATCH_ROOT/cache_colored}"     # its own token projection, fitted on coloured images
@@ -90,6 +91,8 @@ for seed in "${seeds[@]}"; do
   for checkpoint in best latest; do
     if [[ -f "$output/$checkpoint.pt" ]]; then resume=(--resume "$output/$checkpoint.pt"); fi
   done
+  # A run that stopped before its first checkpoint cannot be resumed: set it aside, start again.
+  if [[ ${#resume[@]} == 0 && -f "$output/run.json" ]]; then mv "$output" "$output.stopped_$(date +%s)"; fi
   echo "$case_name seed $seed -> $output"
   python train_multitask.py "${common[@]}" --critic-inputs "$inputs" --robot-state "$state" --seed "$seed" \
     --require-cuda --expected-visible-gpus 1 --num-workers 3 --output-dir "$output" \

@@ -22,6 +22,7 @@ set +u
 source activate "${CONDA_ENV:-internvl}"
 set -u
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false
+export WANDB_INIT_TIMEOUT="${WANDB_INIT_TIMEOUT:-900}"   # a slow W&B answer must not end the run (default 90 s)
 names=(lora frozen)
 name="${names[${SLURM_ARRAY_TASK_ID:?}]}"
 options=(--steps "${STEPS:-20000}")
