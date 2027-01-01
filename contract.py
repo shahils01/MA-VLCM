@@ -124,6 +124,38 @@ def hazard_nll(logits, tau, event, edges):
     return -(before + torch.where(observed, event_term, torch.zeros_like(event_term)))
 
 
+def collision_bin_weights(edges, weight, window, capture_hz=10.):
+    """How much more often training drew the clips of each time bin if their episode ends in a collision.
+
+    --collision-weight draws clips at most `window` seconds before a collision `weight` times as often.
+    Clips lie on the recording's time grid, so a bin across the window's edge gets the mean of its clips.
+    """
+    taus = torch.arange(1, round((edges[-1] + 1) * capture_hz) + 1, dtype=torch.float64) / capture_hz
+    drawn = 1 + (weight - 1) * (taus <= window + 1e-6).double()
+    bins = bin_index(taus + 1e-9, edges)
+    return tuple(float(drawn[bins == b].mean()) if (bins == b).any() else 1. for b in range(len(edges)))
+
+
+def undo_collision_sampling(logits, weights):
+    """Logits without the extra collision clips of training: P(collision, bin) / weight, renormalized.
+
+    Oversampling by w(outcome, bin) teaches P'(o, b | x) = w P(o, b | x) / Z(x). The inputs of a clip do not
+    enter w, so dividing by w and renormalizing gives P back. Returned as log-hazards: same use as the logits.
+    """
+    log_h = F.log_softmax(logits.double(), dim=-1)
+    log_survive = torch.cumsum(log_h[..., 0], dim=1)
+    before = torch.cat((torch.zeros_like(log_survive[:, :1]), log_survive[:, :-1]), dim=1)
+    joint = before[..., None] + log_h[..., 1:]                 # log P'(o, bin b): (B, nbins, K)
+    shift = torch.zeros_like(joint[0])
+    shift[:, OUTCOMES.index("collision")] = torch.as_tensor(weights, dtype=joint.dtype, device=joint.device).log()
+    joint = joint - shift
+    # Probability left at the start of each bin: its own and all later events, or no event at all.
+    parts = torch.cat((torch.logsumexp(joint, dim=-1), log_survive[:, -1:]), dim=1)
+    left = torch.logcumsumexp(parts.flip(1), dim=1).flip(1)
+    none = (left[:, 1:] - left[:, :-1])[..., None]
+    return torch.cat((none, joint - left[:, :-1, None]), dim=-1).to(logits.dtype if logits.dtype == torch.float64 else torch.float32)
+
+
 def hazard_readout(logits, edges, contract):
     """Probabilities, timing and the analytic contract value from hazard logits."""
     h = F.softmax(logits.float(), dim=-1)

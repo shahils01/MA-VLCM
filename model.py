@@ -53,6 +53,9 @@ class ModelConfig:
     num_outcomes: int = 0
     progress_head: bool = False
     reward_contract: dict = None
+    # Set after training with --collision-weight (correct_collision_sampling.py): the outputs are then
+    # the probabilities without the extra collision clips. Empty = outputs as trained.
+    collision_bin_weights: tuple = ()
     critic_inputs: str = "vlm_state"
     robot_state: str = "full"          # data_utils.ROBOT_STATE_DIMS: goal numbers hidden or not, robot colour
     vlm_adapter: str = ""              # LoRA adapter (train_lora_grounding.py) added to the frozen VLM
@@ -354,8 +357,12 @@ class MultimodalValueModel(nn.Module):
         # Every clip contains only observations up to its anchor, which is always the last slot.
         last = temporal[:, -1]
         if self.cfg.head_type == "outcome_time":
-            from contract import hazard_readout
+            from contract import hazard_readout, undo_collision_sampling
             logits = self.outcome_head(last)
+            if self.cfg.collision_bin_weights:
+                if self.training:
+                    raise ValueError("A critic with corrected collision sampling is finished: do not train it further")
+                logits = undo_collision_sampling(logits, self.cfg.collision_bin_weights)
             result = dict(logits=logits)
             if self.cfg.progress_head:
                 result["progress"] = torch.sigmoid(self.progress_head(last).squeeze(-1).float())

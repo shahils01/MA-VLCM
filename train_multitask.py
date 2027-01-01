@@ -575,7 +575,7 @@ def main():
         init_sha256=hashlib.sha256(Path(a.init_checkpoint).read_bytes()).hexdigest() if initial else None,
         # Left out when unused, so that runs from before these options can still be resumed.
         model_config={key:value for key,value in asdict(cfg).items() 
-                      if [key,value] not in (["robot_state","full"],["vlm_adapter",""],["vlm_adapter_sha256",""])},
+                      if [key,value] not in (["robot_state","full"],["vlm_adapter",""],["vlm_adapter_sha256",""],["collision_bin_weights",()])},
         **({"parked_stride":a.parked_stride} if a.parked_stride > 1 else {}),
         **({"collision_sampling":[a.collision_weight,a.collision_window]} if a.collision_weight != 1 else {}),
         **({"select_by_ending":True} if a.select_by_ending else {}),

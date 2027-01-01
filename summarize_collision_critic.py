@@ -1,8 +1,8 @@
 """Do the critics see collisions coming, and at what cost elsewhere? Old and new training side by side.
 
-    python summarize_collision_critic.py BASELINES NEW
+    python summarize_collision_critic.py BASELINES NEW [after_test | best_validation]
 
-Reads after_test_predictions.csv (trained colour pairs). Brackets: 95% intervals over layouts, seeds averaged.
+Reads <name>_predictions.csv (default after_test: test set, trained colour pairs). Brackets: 95% intervals over layouts, seeds averaged.
 """
 import sys
 from pathlib import Path
@@ -50,11 +50,26 @@ def ranking(d):
     return auroc(d.p_collision[keep], crash[keep])
 
 
-def main(old, new):
+def warned_at(d, false_alarms=.1):
+    """Collisions warned of 0.5 s ahead (%) when the alarm level gives every critic the same false alarms."""
+    crash = d.termination_reason == "collision"
+    top = d[~crash | (d.tau >= .5 - 1e-6)].groupby("episode").agg(p=("p_collision", "max"), reason=("termination_reason", "first"))
+    hit = top.reason == "collision"
+    return 100 * (top.p[hit] > np.quantile(top.p[~hit], 1 - false_alarms)).mean()
+
+
+def folder_of(root, before, after):
+    """The earlier run of a critic: old training, or another version with the new names."""
+    return next((Path(root) / name for name in (before, after) if name and (Path(root) / name).exists()), None)
+
+
+def main(old, new, name="after_test"):
+    split = name
     rng, rows, names, sums = np.random.default_rng(0), {}, [], {}
     for title, before, after in CRITICS:
-        for label, folder in (("before", before and Path(old) / before), ("collision weight", Path(new) / after)):
-            files = sorted(folder.glob("seed*/after_test_predictions.csv")) if folder else []
+        for label, folder in (("before", folder_of(old, before, after)), ("new", Path(new) / after)):
+            files = sorted(folder.glob(f"seed*/{split}_predictions.csv")) if folder else []
+            files = [f for f in files if label == "new" or (Path(new) / after / f.parent.name / f.name).exists()]
             if not files:
                 continue
             data = [pd.read_csv(f, usecols=COLUMNS) for f in files]
@@ -69,6 +84,7 @@ def main(old, new):
                 digits = 0 if "%" in name else 3
                 cells[name] = f"{s.sum() / n.sum():.{digits}f} [{low:.{digits}f}, {high:.{digits}f}]"
             cells["Collision AUROC, last second"] = f"{np.mean([ranking(d) for d in data]):.3f}"
+            cells["Warned 0.5 s ahead at 10% false alarms (%)"] = f"{np.mean([warned_at(d) for d in data]):.0f}"
             scores = sum(paired(d) for d in data) / len(data)
             pick = rng.integers(0, len(scores), (4000, len(scores)))
             for part in ("all", "late"):
@@ -78,13 +94,13 @@ def main(old, new):
             rows[f"{title}, {label}"] = cells
     if not rows:
         raise SystemExit("No finished runs")
-    print("# Collision-weighted critics against the earlier training\n")
+    print(f"# {Path(new).name} against {Path(old).name}, {split}\n")
     table = pd.DataFrame(rows).T
     print("| Critic | " + " | ".join(table.columns) + " |\n" + "|---" * (len(table.columns) + 1) + "|")
     for name, row in table.iterrows():
         print(f"| {name} | " + " | ".join(row) + " |")
     print("\n## Differences (negative value error = better)\n\n| Comparison | " + " | ".join(names) + " |\n" + "|---" * (len(names) + 1) + "|")
-    weight = "collision weight"
+    weight = "new"
     for title, a, b in [(f"{t}: new - old", (t, weight), (t, "before")) for t, *_ in CRITICS] + [
             (f"LoRA - states, {goal}", (f"SmolVLM + LoRA, {goal}", weight), (f"States, {goal}", weight)) for goal in ("goal hidden", "goal given")]:
         if a not in sums or b not in sums:

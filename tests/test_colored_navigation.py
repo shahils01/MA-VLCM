@@ -3,6 +3,8 @@ import unittest
 
 import torch
 
+from contract import (DEFAULT_BIN_EDGES, OUTCOMES, RewardContract, collision_bin_weights, hazard_readout,
+                      undo_collision_sampling)
 from contract_eval import paired_instruction_test
 from data_utils import FormationClipDataset, ROBOT_COLORS, ROBOT_STATE_DIMS, moving_anchors, robot_state
 from train_multitask import JointClipDataset, dataset_partitions, parse_args, selection_score
@@ -93,6 +95,31 @@ class ColoredNavigationTests(unittest.TestCase):
             values = weighted.sample_weights[group & near].unique(), weighted.sample_weights[group & ~near].unique()
             self.assertAlmostEqual((values[0].max() / values[1].max()).item(), 5., places=6)
         self.assertTrue(all(episodes[i]["termination_reason"] == "collision" for (i, _), n in zip(weighted.samples, near) if n))
+
+    def test_collision_sampling_is_divided_out_exactly(self):
+        torch.manual_seed(0)
+        edges, contract = DEFAULT_BIN_EDGES, RewardContract()
+        weights = collision_bin_weights(edges, 5., 2.)
+        self.assertEqual(weights[:8], (5.,) * 8)        # bins of .25 s up to 2 s
+        self.assertAlmostEqual(weights[8], 7 / 3)       # clips at 2.0, 2.1 and 2.2 s, of which only 2.0 was drawn more
+        self.assertEqual(set(weights[9:]), {1.})
+        true = torch.randn(6, len(edges), 1 + len(OUTCOMES), dtype=torch.float64)
+        h = true.log_softmax(-1).exp()
+        survive = h[..., 0].cumprod(1)
+        before = torch.cat((torch.ones_like(survive[:, :1]), survive[:, :-1]), 1)
+        joint, never = before[..., None] * h[..., 1:], survive[:, -1]
+        drawn = joint.clone()                           # what a perfect critic learns from the weighted clips
+        drawn[..., OUTCOMES.index("collision")] *= torch.tensor(weights, dtype=torch.float64)
+        total = drawn.sum((1, 2)) + never
+        drawn, never = drawn / total[:, None, None], never / total
+        later = torch.cat((drawn.sum(-1), never[:, None]), 1).flip(1).cumsum(1).flip(1)
+        learned = torch.cat((later[:, 1:, None], drawn), -1) / later[:, :-1, None]
+        fixed = undo_collision_sampling(learned.log(), weights)
+        want, got, biased = (hazard_readout(x, edges, contract) for x in (true, fixed, learned.log()))
+        for key in want:
+            self.assertTrue(torch.allclose(want[key], got[key], atol=1e-5), key)
+        self.assertTrue((biased["value"] < want["value"]).all())          # the extra collisions made it pessimistic
+        self.assertTrue(torch.allclose(undo_collision_sampling(true, (1.,) * len(edges)), true.log_softmax(-1), atol=1e-9))
 
     def test_checkpoint_choice_counts_every_ending_equally(self):
         metrics = dict(by_task={"goal_to_goal": dict(nll=9.)}, by_termination_reason=dict(success=dict(nll=1.), collision=dict(nll=3.)))
