@@ -153,9 +153,10 @@ def distinct_frames(ep, donor=None):
 
 
 class Jobs(Dataset):
-    def __init__(self, changed, change, batch, preprocess):
+    def __init__(self, changed, change, batch, preprocess, use=None):
         self.changed, self.change, self.preprocess, self.jobs, self.where = changed, change, preprocess, [], []
-        for i, ep in enumerate(changed.episodes):
+        for i in use if use is not None else range(len(changed.episodes)):
+            ep = changed.episodes[i]
             donor = changed.episodes[ep["donor"]] if change == "image_other_scene" else None
             frames, where = distinct_frames(ep, donor)
             if change == "image_empty_floor":
@@ -172,17 +173,17 @@ class Jobs(Dataset):
         return i, self.preprocess(images, [self.changed.text(self.change, i)] * len(images))
 
 
-def encode(changed, change, encoder, critics, batch, workers):
+def encode(changed, change, encoder, critics, batch, workers, use):
     """Features of every episode, per critic (the token projection is the critic's own)."""
-    jobs = Jobs(changed, change, batch, encoder.cpu_preprocessor)
-    blocks = [[[] for _ in changed.episodes] for _ in critics]
+    jobs = Jobs(changed, change, batch, encoder.cpu_preprocessor, use)
+    blocks = [{i: [] for i in use} for _ in critics]
     grid = "grid" in critics[0].cfg.parts
     for i, inputs in DataLoader(jobs, batch_size=None, num_workers=workers, pin_memory=True,
                                 **({"prefetch_factor": 4} if workers else {})):
         features = encoder.encode_inputs(inputs)
         for c, critic in enumerate(critics):
             blocks[c][i].append((critic.shorten_tokens(features) if grid else features).cpu().half())
-    return [[torch.cat(b)[w] for b, w in zip(per_critic, jobs.where)] for per_critic in blocks]
+    return [[torch.cat(b)[w] for b, w in zip(per_critic.values(), jobs.where)] for per_critic in blocks]
 
 
 def main():
@@ -197,6 +198,7 @@ def main():
     p.add_argument("--images", type=int, default=32, help="Pictures per SmolVLM batch")
     p.add_argument("--num-workers", type=int, default=7)
     p.add_argument("--index", default=None, help="Episode index of an earlier run (CACHE_DIR/index), to start faster")
+    p.add_argument("--only", nargs="+", default=[], help="Evaluate only these episodes, e.g. episode_301128")
     p.add_argument("--present-only", action="store_true", help="Local check: use only the episodes that are here")
     a = p.parse_args()
     device = torch.device("cuda")
@@ -216,7 +218,8 @@ def main():
     episodes = load_episodes(a.dataset, a.split, a.index, a.present_only)
     episodes = [prepare_episode(ep, .99, "control", 10., 20, contract=RewardContract(**cfg.reward_contract),
                                 target="contract", state=cfg.robot_state) for ep in episodes]
-    add_donors(episodes)
+    add_donors(episodes)                                # donors come from all loaded episodes
+    use = [i for i, ep in enumerate(episodes) if not a.only or Path(ep["path"]).stem in a.only]
     changed = ChangedInputs(a.marl_root, episodes)
     worst = max(np.abs(np.asarray(changed.draw(changed.floor, ep, f), int)
                        - np.asarray(read_images(ep, [f])[0], int)).max()
@@ -226,9 +229,12 @@ def main():
         raise ValueError("Redrawn pictures do not match the recorded ones")
     encoder = SmolVLMBackbone(cfg, device).eval() if cfg.uses_vlm else None
     for change in a.changes if encoder else ["original"]:
-        features = encode(changed, change, encoder, critics, a.images, a.num_workers) if encoder else [None] * len(critics)
+        folders = [Path(a.output_dir) / Path(path).parent.name for path in a.critic]
+        if all((folder / f"{change}_predictions.csv").exists() for folder in folders):
+            continue                                   # finished before an interruption
+        features = encode(changed, change, encoder, critics, a.images, a.num_workers, use) if encoder else [None] * len(critics)
         for path, critic, values in zip(a.critic, critics, features):
-            clips = FormationClipDataset(episodes, cfg.clip_len, 1, include_terminal=False, parked_stride=10)
+            clips = FormationClipDataset([episodes[i] for i in use], cfg.clip_len, 1, include_terminal=False, parked_stride=10)
             clips.parts, clips.features = (cfg.parts if values else ("state",)), values
             out = Path(a.output_dir) / Path(path).parent.name
             out.mkdir(parents=True, exist_ok=True)

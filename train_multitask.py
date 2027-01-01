@@ -170,7 +170,7 @@ def adapt_normalizers(model, statistics):
 
 
 class JointClipDataset(FormationClipDataset):
-    def __init__(self, *args, task_statistics, balance_agent_counts=False, **kwargs):
+    def __init__(self, *args, task_statistics, balance_agent_counts=False, collision_weight=1., collision_window=2., **kwargs):
         super().__init__(*args, **kwargs)
         self.task_statistics = task_statistics
         self.task_ids = {task: i for i, task in enumerate(task_statistics)}
@@ -184,7 +184,19 @@ class JointClipDataset(FormationClipDataset):
         sizes_per_task = Counter(task for task, size in counts)
         # Equal task probability, then equal team-size probability within each task.
         weights = [1. / (sizes_per_task[task] * counts[task, size]) for task, size in groups]
+        # Clips shortly before a collision are drawn more often. Each (task, size) group keeps its total.
+        boost = [collision_weight if self.before_collision(*sample, collision_window) else 1. for sample in self.samples]
+        group_boost = Counter()
+        for group, value in zip(groups, boost):
+            group_boost[group] += value
+        weights = [weight * (value * (counts[group] / group_boost[group])) for weight, value, group in zip(weights, boost, groups)]
         self.sample_weights = torch.tensor(weights, dtype=torch.double)
+
+    def before_collision(self, ep_index, anchor, window):
+        """Does this clip end at most `window` seconds before its episode's collision?"""
+        ep = self.episodes[ep_index]
+        return ep["termination_reason"] == "collision" and \
+            float(ep["timestamps"][-1] - ep["timestamps"][ep["selected_indices"][anchor]]) <= window + 1e-6
 
     def __getitem__(self, index):
         row = super().__getitem__(index)
@@ -200,7 +212,10 @@ def collate_joint(rows):
     return batch
 
 
-def selection_score(metrics, task_statistics, head_type="value"):
+def selection_score(metrics, task_statistics, head_type="value", by_ending=False):
+    if by_ending:
+        # Success, collision, leaving the floor and timeout count equally, however many clips each has.
+        return float(np.mean([result["nll"] for result in metrics["by_termination_reason"].values()]))
     if set(metrics["by_task"]) != set(task_statistics):
         raise ValueError("Validation must contain every evaluated task")
     if head_type == "outcome_time":
@@ -303,6 +318,9 @@ def parse_args(argv=None):
     p.add_argument("--shaping-scale", type=float, default=1., help="k in Phi(s) = -k (1 - team progress)")
     p.add_argument("--task-normalization", action="store_true", help="Train normalized outputs using each task's train-only mean/std")
     p.add_argument("--balance-agent-counts", action="store_true", help="Sample team sizes equally within each task")
+    p.add_argument("--collision-weight", type=float, default=1., help="Draw training clips shortly before a collision this many times as often")
+    p.add_argument("--collision-window", type=float, default=2., help="Seconds before the collision that --collision-weight covers")
+    p.add_argument("--select-by-ending", action="store_true", help="Choose the checkpoint by the mean NLL of the endings (success, collision, ...), each counted equally")
     p.add_argument("--formation-context", action="store_true", help="Add recorded hold fraction and settled fraction to both ablations")
     p.add_argument("--discount-reference-hz", type=float, default=0., help="Gamma's reference rate; 0 keeps legacy native-step discounting")
     p.add_argument("--expected-control-hz", type=float, default=0., help="Require this native control rate in every archive; 0 accepts recorded rates")
@@ -349,6 +367,10 @@ def parse_args(argv=None):
         p.error("--dataset-splits and --robot-state belong to the coloured navigation data: use --experiment navigation_only")
     if a.vlm_adapter and not VLM_PARTS & set(CRITIC_INPUTS[a.critic_inputs]):
         p.error("--vlm-adapter needs a critic that uses the VLM")
+    if a.collision_weight <= 0 or a.collision_window < 0:
+        p.error("--collision-weight must be positive and --collision-window nonnegative")
+    if a.select_by_ending and (a.head_type != "outcome_time" or a.experiment != "navigation_only"):
+        p.error("--select-by-ending needs --head-type outcome_time and --experiment navigation_only")
     if a.dataset_splits and a.split_manifest:
         p.error("Use --dataset-splits or --split-manifest, not both")
     if a.num_agents is None and a.experiment != "legacy":
@@ -555,6 +577,8 @@ def main():
         model_config={key:value for key,value in asdict(cfg).items() 
                       if [key,value] not in (["robot_state","full"],["vlm_adapter",""],["vlm_adapter_sha256",""])},
         **({"parked_stride":a.parked_stride} if a.parked_stride > 1 else {}),
+        **({"collision_sampling":[a.collision_weight,a.collision_window]} if a.collision_weight != 1 else {}),
+        **({"select_by_ending":True} if a.select_by_ending else {}),
         experiment=a.experiment, num_agents=a.num_agents,
         navigation_condition=a.navigation_condition, gamma=a.gamma,
         image_hz=a.image_hz,clip_stride=a.clip_stride,seed=a.seed,training_tasks=a.training_tasks,
@@ -608,10 +632,11 @@ def main():
         return
     datasets = {name:JointClipDataset(refs,cfg.clip_len,a.clip_stride,feature_dir,cfg,
                     include_terminal=False,pixel_dir=pixel_dir,projection=projection,task_statistics=task_stats,
-                    balance_agent_counts=a.balance_agent_counts,parked_stride=a.parked_stride) for name,refs in used.items()}
+                    balance_agent_counts=a.balance_agent_counts,parked_stride=a.parked_stride,
+                    collision_weight=a.collision_weight,collision_window=a.collision_window) for name,refs in used.items()}
     generator = torch.Generator()
     sampler = (WeightedRandomSampler(datasets["train"].sample_weights,len(datasets["train"]),replacement=True,generator=generator)
-               if len(a.training_tasks)>1 or a.balance_agent_counts else None)
+               if len(a.training_tasks)>1 or a.balance_agent_counts or a.collision_weight!=1 else None)
     train_loader = DataLoader(datasets["train"],batch_size=a.batch_size,sampler=sampler,
                              shuffle=sampler is None,generator=generator,
                              num_workers=a.num_workers,collate_fn=collate_joint,
@@ -714,7 +739,7 @@ def main():
                     accelerator=accelerator,num_workers=a.num_workers)
         if accelerator.is_main_process:
             # Lower is better: macro task NLL (outcome_time) or macro normalized MSE (value heads).
-            metrics["macro_task_normalized_mse"]=selection_score(metrics,task_stats,a.head_type)
+            metrics["macro_task_normalized_mse"]=selection_score(metrics,task_stats,a.head_type,a.select_by_ending)
             (root/f"{label}_metrics.json").write_text(json.dumps(metrics,indent=2)+"\n")
             payload[0]=metrics
         return broadcast_object_list(payload)[0]
@@ -766,6 +791,10 @@ def main():
                     else:
                         flat={key:result.get(key) for key in ("mse","mae","r2","success_auroc","contract_return_spearman")}
                     log.update({f"validation/{task}/{key}":value for key,value in flat.items() if value is not None})
+                if outcome_time:
+                    log.update({f"validation/ending/{reason}_{key}":value for reason,result in validation["by_termination_reason"].items()
+                                for key,value in (("nll",result["nll"]),("value_mae",(result["value"] or {}).get("mae")),
+                                                  ("right_outcome",result.get("outcome_accuracy"))) if value is not None})
                 log.update({f"validation/paired_instruction/{subset}_{part}":result["accuracy"]
                             for subset,parts in validation.get("paired_instruction",{}).items()
                             for part,result in parts.items()})

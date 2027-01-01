@@ -5,7 +5,7 @@ import torch
 
 from contract_eval import paired_instruction_test
 from data_utils import FormationClipDataset, ROBOT_COLORS, ROBOT_STATE_DIMS, moving_anchors, robot_state
-from train_multitask import dataset_partitions, parse_args
+from train_multitask import JointClipDataset, dataset_partitions, parse_args, selection_score
 
 
 def episode(goal=(.7, .2), moving=5, frames=40, **extra):
@@ -71,6 +71,33 @@ class ColoredNavigationTests(unittest.TestCase):
         # Notices the mismatch only during the last third.
         self.assertEqual(accuracy(lambda stage, text, driven, t: float(text == driven and t >= 8))["late"], 1.)
         self.assertEqual(accuracy(lambda stage, text, driven, t: float(text == driven and t >= 8))["early"], .5)
+
+    def test_clips_before_a_collision_are_drawn_more_often(self):
+        def ep(reason, robots):
+            e = episode(frames=40, timestamps=torch.arange(40) / 10, returns=torch.zeros(40))
+            return dict(e, termination_reason=reason, num_agents=robots, task_domain="goal_to_goal", complete=True)
+        episodes = [ep("collision", 3), ep("success", 3), ep("success", 4), ep("collision", 4), ep("success", 4)]
+        stats = {"goal_to_goal": dict(target_mean=0., target_std=1.)}
+        def dataset(**kwargs):
+            return JointClipDataset(episodes, 8, include_terminal=False, task_statistics=stats, balance_agent_counts=True, **kwargs)
+        plain, weighted = dataset(), dataset(collision_weight=5., collision_window=2.)
+        self.assertTrue(torch.equal(plain.sample_weights, dataset(collision_weight=1.).sample_weights))
+        for robots in (3, 4):                           # each team size keeps its share
+            group = torch.tensor([episodes[i]["num_agents"] == robots for i, _ in plain.samples])
+            self.assertAlmostEqual(weighted.sample_weights[group].sum().item(), .5, places=9)
+            near = torch.tensor([weighted.before_collision(*s, 2.) for s in weighted.samples])
+            times = {float(episodes[i]["timestamps"][-1] - episodes[i]["timestamps"][t])
+                     for (i, t), n in zip(weighted.samples, near) if n}
+            self.assertLessEqual(max(times), 2 + 1e-5)
+            self.assertGreater(len(times), 15)
+            values = weighted.sample_weights[group & near].unique(), weighted.sample_weights[group & ~near].unique()
+            self.assertAlmostEqual((values[0].max() / values[1].max()).item(), 5., places=6)
+        self.assertTrue(all(episodes[i]["termination_reason"] == "collision" for (i, _), n in zip(weighted.samples, near) if n))
+
+    def test_checkpoint_choice_counts_every_ending_equally(self):
+        metrics = dict(by_task={"goal_to_goal": dict(nll=9.)}, by_termination_reason=dict(success=dict(nll=1.), collision=dict(nll=3.)))
+        self.assertEqual(selection_score(metrics, {"goal_to_goal": {}}, "outcome_time"), 9.)
+        self.assertEqual(selection_score(metrics, {"goal_to_goal": {}}, "outcome_time", by_ending=True), 2.)
 
     def test_options(self):
         base = ["--output-dir", "o", "--gotogoal-dataset", "g"]

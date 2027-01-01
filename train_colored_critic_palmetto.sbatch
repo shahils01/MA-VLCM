@@ -16,6 +16,9 @@
 #   2 cnn_state     small CNN + states, goals hidden    (sees the image, cannot read)
 #   3 vlm_state     frozen SmolVLM, last token + states, goals hidden
 #   4 grid_state    frozen SmolVLM, 8x8 image tokens after the text + states, goals hidden
+# With ADAPTER (and its CACHE_DIR), see submit_collision_critic.sh:
+#     lora_state    grid_state with SmolVLM + LoRA, goals hidden
+#     lora_goal     grid_state with SmolVLM + LoRA, states with the goal numbers
 # Submit all stages with submit_colored_critic.sh. STAGE is cache, train or summary.
 set -euo pipefail
 : "${SLURM_JOB_ID:?Submit with submit_colored_critic.sh}"
@@ -46,7 +49,7 @@ common=(--experiment navigation_only --num-agents 3 4 5 6
   --batch-size 1024 --grad-accum-steps 4 --lr .0001 --epochs "${EPOCHS:-60}" --patience "${PATIENCE:-10}" --checkpoint-every 100)
 
 # A LoRA adapter from train_lora_grounding.py: only for CASES="grid_state", with its own CACHE_DIR.
-if [[ -n "${ADAPTER:-}" ]]; then common+=(--vlm-adapter "$ADAPTER"); fi
+if [[ -n "${ADAPTER:-}" && -z "${LORA_CACHE_DIR:-}" ]]; then common+=(--vlm-adapter "$ADAPTER"); fi
 
 if [[ "$STAGE" == cache ]]; then
   # The array tasks share the episodes; finished ones are skipped after a requeue.
@@ -76,12 +79,23 @@ if [[ "$STAGE" == cache ]]; then
 fi
 if [[ "$STAGE" == summary ]]; then
   python summarize_colored_critic.py "$RUN_ROOT" | tee "$RUN_ROOT/comparison.md"
+  if [[ -n "${COLLISION_WEIGHT:-}" ]]; then
+    python summarize_collision_critic.py "${BASELINES:?}" "$RUN_ROOT" | tee "$RUN_ROOT/collisions.md"
+  fi
   exit
 fi
 
 case_name="${cases[${SLURM_ARRAY_TASK_ID:?}]}"
 inputs="$case_name" state=color label="${LABEL:-}$case_name"
 if [[ "$case_name" == state_goal ]]; then inputs=state_only state=color_and_goal; fi
+if [[ "$case_name" == lora_* ]]; then                     # the last --cache-dir counts
+  common+=(--vlm-adapter "${ADAPTER:?}" --cache-dir "${LORA_CACHE_DIR:?}")
+  inputs=grid_state
+  if [[ "$case_name" == lora_goal ]]; then state=color_and_goal; fi
+fi
+if [[ -n "${COLLISION_WEIGHT:-}" ]]; then
+  common+=(--collision-weight "$COLLISION_WEIGHT" --collision-window "${COLLISION_WINDOW:-2}" --select-by-ending)
+fi
 pids=()
 trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
 for seed in "${seeds[@]}"; do
