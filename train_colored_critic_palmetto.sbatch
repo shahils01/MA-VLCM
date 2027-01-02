@@ -19,6 +19,8 @@
 # With ADAPTER (and its CACHE_DIR), see submit_collision_critic.sh:
 #     lora_state    grid_state with SmolVLM + LoRA, goals hidden
 #     lora_goal     grid_state with SmolVLM + LoRA, states with the goal numbers
+#     lora_goal_fixed, lora_goal_tuned   lora_goal that starts as the trained state_goal critic of STATES_ROOT (same
+#                   seed), with the image branch added at zero; the copied part stays fixed or learns 10 times slower
 # Submit all stages with submit_colored_critic.sh. STAGE is cache, train or summary.
 set -euo pipefail
 : "${SLURM_JOB_ID:?Submit with submit_colored_critic.sh}"
@@ -77,6 +79,12 @@ if [[ "$STAGE" == cache ]]; then
   done
   exit
 fi
+if [[ "$STAGE" == added_summary ]]; then                 # submit_added_images.sh
+  for split in best_validation after_test; do
+    python summarize_added_images.py "${STATES_ROOT:?}" "$RUN_ROOT" "$split" | tee "$RUN_ROOT/$split.md"
+  done
+  exit
+fi
 if [[ "$STAGE" == summary ]]; then
   python summarize_colored_critic.py "$RUN_ROOT" | tee "$RUN_ROOT/comparison.md"
   if [[ -n "${COLLISION_WEIGHT:-}" ]]; then
@@ -91,7 +99,7 @@ if [[ "$case_name" == state_goal ]]; then inputs=state_only state=color_and_goal
 if [[ "$case_name" == lora_* ]]; then                     # the last --cache-dir counts
   common+=(--vlm-adapter "${ADAPTER:?}" --cache-dir "${LORA_CACHE_DIR:?}")
   inputs=grid_state
-  if [[ "$case_name" == lora_goal ]]; then state=color_and_goal; fi
+  if [[ "$case_name" == lora_goal* ]]; then state=color_and_goal; fi
 fi
 if [[ -n "${COLLISION_WEIGHT:-}" ]]; then
   common+=(--collision-weight "$COLLISION_WEIGHT" --collision-window "${COLLISION_WINDOW:-2}" --select-by-ending)
@@ -105,13 +113,18 @@ for seed in "${seeds[@]}"; do
   for checkpoint in best latest; do
     if [[ -f "$output/$checkpoint.pt" ]]; then resume=(--resume "$output/$checkpoint.pt"); fi
   done
+  init=()
+  case "$case_name" in
+    lora_goal_fixed) init=(--init-states "${STATES_ROOT:?}/state_goal/seed$seed/best.pt" --state-lr-scale 0) ;;
+    lora_goal_tuned) init=(--init-states "${STATES_ROOT:?}/state_goal/seed$seed/best.pt" --state-lr-scale .1) ;;
+  esac
   # A run that stopped before its first checkpoint cannot be resumed: set it aside, start again.
   if [[ ${#resume[@]} == 0 && -f "$output/run.json" ]]; then mv "$output" "$output.stopped_$(date +%s)"; fi
   echo "$case_name seed $seed -> $output"
   python train_multitask.py "${common[@]}" --critic-inputs "$inputs" --robot-state "$state" --seed "$seed" \
     --require-cuda --expected-visible-gpus 1 --num-workers 3 --output-dir "$output" \
     --wandb --wandb-project "$WANDB_PROJECT" --wandb-entity "$WANDB_ENTITY" \
-    --wandb-group "$label" --wandb-run-name "$label-seed$seed" "${resume[@]}" \
+    --wandb-group "$label" --wandb-run-name "$label-seed$seed" "${init[@]}" "${resume[@]}" \
     > "$RUN_ROOT/logs/$case_name-seed$seed.out" 2> "$RUN_ROOT/logs/$case_name-seed$seed.err" &
   pids+=("$!")
 done

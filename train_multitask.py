@@ -224,6 +224,34 @@ def selection_score(metrics, task_statistics, head_type="value", by_ending=False
     return float(np.mean([metrics["by_task"][task]["mse"] / task_statistics[task]["target_std"]**2 for task in task_statistics]))
 
 
+def start_from_states(model, checkpoint):
+    """Copy a trained state_only critic into one that also sees images. The image columns of the fusion
+    layer start at zero, so at first the values are exactly those of the copied critic."""
+    source, cfg = ModelConfig(**checkpoint["model_config"]), model.cfg
+    same = ("robot_state", "robot_obs_dim", "clip_len", "d_model", "gnn_layers", "temporal_layers", "attention_heads",
+            "formation_context", "head_type", "time_bin_edges", "num_outcomes", "progress_head", "reward_contract",
+            "collision_bin_weights", "task_label_names")
+    different = [key for key in same if asdict(source)[key] != asdict(cfg)[key]]
+    if source.parts != ("state",) or cfg.parts[-1] != "state" or different:
+        raise ValueError(f"--init-states needs a matching state_only critic; different: {different}")
+    weights = dict(checkpoint["model_state"])
+    states = weights.pop("fuse.0.weight")
+    missing, unexpected = model.load_state_dict(weights, strict=False)
+    if unexpected or any(not key.startswith(("token_", "visual.", "cnn.", "fuse.0.weight")) for key in missing):
+        raise ValueError(f"Critics do not match: missing {missing}, unexpected {unexpected}")
+    with torch.no_grad():
+        model.fuse[0].weight.zero_()
+        model.fuse[0].weight[:, -cfg.d_model:] = states
+
+
+def parameter_groups(model, lr, state_lr_scale):
+    """The image branch and the fusion layer learn at lr, everything copied from the states critic at lr * scale."""
+    new = ("token_reader.", "visual.", "cnn.", "fuse.")
+    named = list(model.named_parameters())
+    return [dict(params=[p for name, p in named if name.startswith(new)], lr=lr),
+            dict(params=[p for name, p in named if not name.startswith(new)], lr=lr * state_lr_scale)]
+
+
 def train_outcome_epoch(model, loader, optimizer, accelerator, progress_weight=0.):
     model.train()
     totals = torch.zeros(3, device=accelerator.device)
@@ -293,6 +321,8 @@ def parse_args(argv=None):
     p.add_argument("--require-cuda", action="store_true", help="Fail clearly instead of training on CPU when a GPU job cannot see CUDA")
     p.add_argument("--expected-visible-gpus", type=int, default=0, help="Require this many visible CUDA GPUs; 0 disables the check")
     p.add_argument("--init-checkpoint", default="", help="Optional frozen-backbone best.pt; required for legacy mode; starts a new optimizer")
+    p.add_argument("--init-states", default="", help="best.pt of a state_only critic with the same --robot-state: start from it and add the image branch at zero")
+    p.add_argument("--state-lr-scale", type=float, default=0., help="With --init-states: learning rate of the copied weights, as a fraction of --lr; 0 keeps them fixed")
     p.add_argument("--output-dir", required=True)
     p.add_argument("--cache-dir", default="outputs/cache")
     p.add_argument("--expected-formation-episodes", type=int, default=None, help="Raw source count before filters; 0 disables")
@@ -391,6 +421,10 @@ def parse_args(argv=None):
         p.error("The new ablations start fresh; omit --init-checkpoint to keep their initialization comparable")
     if a.init_checkpoint and a.critic_inputs != "vlm_state":
         p.error("--init-checkpoint belongs to the vlm_state critic")
+    if a.init_states and (a.init_checkpoint or a.critic_inputs not in ("grid_state", "vlm_state", "cnn_state")):
+        p.error("--init-states adds images to a states critic: use --critic-inputs grid_state, vlm_state or cnn_state")
+    if a.state_lr_scale < 0:
+        p.error("--state-lr-scale must be nonnegative")
     if "state" not in CRITIC_INPUTS[a.critic_inputs]:
         a.formation_context = False  # hold/settling fractions are robot state
     if a.split_seed is None:
@@ -495,7 +529,7 @@ def main():
             critic_inputs=a.critic_inputs, robot_state=a.robot_state, robot_obs_dim=ROBOT_STATE_DIMS[a.robot_state],
             vlm_adapter=str(Path(a.vlm_adapter).resolve()) if a.vlm_adapter else "",
             vlm_adapter_sha256=adapter_digest(a.vlm_adapter) if a.vlm_adapter else "",
-            task_label_names=() if VLM_PARTS & set(CRITIC_INPUTS[a.critic_inputs]) else tuple(tasks))
+            task_label_names=() if VLM_PARTS & set(CRITIC_INPUTS[a.critic_inputs]) and not a.init_states else tuple(tasks))
     if a.resume and (cfg.value_head_mode != a.value_head_mode or bool(cfg.task_names) != a.task_normalization
                      or cfg.formation_context != a.formation_context or cfg.head_type != a.head_type
                      or cfg.critic_inputs != a.critic_inputs or cfg.robot_state != a.robot_state
@@ -579,6 +613,7 @@ def main():
         **({"parked_stride":a.parked_stride} if a.parked_stride > 1 else {}),
         **({"collision_sampling":[a.collision_weight,a.collision_window]} if a.collision_weight != 1 else {}),
         **({"select_by_ending":True} if a.select_by_ending else {}),
+        **({"init_states":[hashlib.sha256(Path(a.init_states).read_bytes()).hexdigest(),a.state_lr_scale]} if a.init_states else {}),
         experiment=a.experiment, num_agents=a.num_agents,
         navigation_condition=a.navigation_condition, gamma=a.gamma,
         image_hz=a.image_hz,clip_stride=a.clip_stride,seed=a.seed,training_tasks=a.training_tasks,
@@ -662,8 +697,11 @@ def main():
             for i,task in enumerate(cfg.task_names):
                 model.task_target_mean[i] = task_stats[task]["target_mean"]
                 model.task_target_std[i] = task_stats[task]["target_std"]
+    if a.init_states:
+        start_from_states(model,torch.load(a.init_states,map_location="cpu",weights_only=True))
     initial_model_state = {key:value.clone() for key,value in model.checkpoint_state().items()}
-    optimizer = torch.optim.AdamW(model.parameters(),lr=a.lr,weight_decay=a.weight_decay)
+    optimizer = torch.optim.AdamW(parameter_groups(model,a.lr,a.state_lr_scale) if a.init_states else model.parameters(),
+                                  lr=a.lr,weight_decay=a.weight_decay)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer,mode="min",factor=.5,patience=2)
     start, best, stale = 0, float("inf"), 0
     if a.resume:
@@ -689,7 +727,7 @@ def main():
             raise ValueError("epochs must exceed the resumed epoch")
     run = dict(args=vars(a),model_config=asdict(cfg),signature=signature,
         initial_checkpoint=str(Path(a.init_checkpoint).resolve()) if initial else None, task_statistics=task_stats,
-        initialization="warm_start" if initial else "pretrained SmolVLM-500M with fresh critic layers"
+        initialization="warm_start" if initial else "states critic, image branch added at zero" if a.init_states else "pretrained SmolVLM-500M with fresh critic layers"
                        if cfg.uses_vlm else "fresh critic layers, no VLM",
         critic_inputs=list(cfg.parts), trainable_parameters=sum(p.numel() for p in model.parameters() if p.requires_grad),
         selection=selection,

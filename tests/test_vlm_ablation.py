@@ -1,4 +1,5 @@
 """Each critic variant must use exactly the inputs it is named after."""
+from dataclasses import asdict, replace
 from pathlib import Path
 import tempfile
 import unittest
@@ -11,7 +12,7 @@ from data_utils import (cache_features, cache_pixels, collate_clips, feature_cac
 from model import (CRITIC_INPUTS, VLM_PARTS, ModelConfig, MultimodalValueModel, fit_token_projection,
                    shorten_tokens, smolvlm_inputs)
 from test_multitask_value import fixture_episode
-from train_multitask import TASKS, manifest_partitions, parse_args
+from train_multitask import TASKS, manifest_partitions, parameter_groups, parse_args, start_from_states
 
 torch.set_num_threads(1)
 
@@ -63,6 +64,28 @@ class VlmAblationTests(unittest.TestCase):
         self.assertTrue(args.formation_context)
         self.assertEqual((args.seed, args.split_seed), (43, 42))
         self.assertEqual(parse_args(base + ["--seed", "7"]).split_seed, 7)
+
+    def test_images_are_added_to_a_trained_states_critic(self):
+        torch.manual_seed(1)
+        states = MultimodalValueModel(config("state_only"), load_backbone=False).eval()
+        checkpoint = dict(model_config=asdict(states.cfg), model_state=states.checkpoint_state())
+        model = MultimodalValueModel(replace(config("grid_state"), task_label_names=TASKS), load_backbone=False).eval()
+        start_from_states(model, checkpoint)
+        batch = dict(random_batch(), vl_features=torch.randn(4, 4, 64, 256))
+        torch.testing.assert_close(model(batch), states(batch), rtol=0, atol=1e-5)
+        # With scale 0 only the image branch and the fusion layer change, and the image then matters.
+        before = {name: p.detach().clone() for name, p in model.named_parameters()}
+        optimizer = torch.optim.AdamW(parameter_groups(model, 1e-2, 0.), lr=1e-2, weight_decay=.01)
+        for _ in range(3):
+            optimizer.zero_grad()
+            model(batch, return_outputs=True)["logits"].square().mean().backward()
+            optimizer.step()
+        changed = {name.split(".")[0] for name, p in model.named_parameters() if not torch.equal(p, before[name])}
+        self.assertEqual(changed, {"token_reader", "fuse"})
+        self.assertFalse(torch.equal(model(batch), model(dict(batch, vl_features=batch["vl_features"].flip(0)))))
+        checkpoint["model_config"]["robot_state"] = "color"
+        with self.assertRaises(ValueError):
+            start_from_states(model, checkpoint)
 
     def test_small_images_line_up_with_the_clip(self):
         with tempfile.TemporaryDirectory() as root:

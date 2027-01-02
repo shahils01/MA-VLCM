@@ -23,7 +23,7 @@ export OMP_NUM_THREADS=1 PYTHONUNBUFFERED=1
 out="${RUN_ROOT}_corrected"
 python correct_collision_sampling.py --run-root "$RUN_ROOT" --output-dir "$out" \
   --dataset "${DATASET:-/scratch/anshuln/manyagent_gotogoal_10ft_colored_4800}"
-for split in best_validation after_test after_test_unseen; do
+for split in best_validation after_test; do     # unseen pairs: see the metrics files, they have no swapped layouts
   python summarize_collision_critic.py "$RUN_ROOT" "$out" "$split" > "$out/${split}_against_uncorrected.md" &
   python summarize_collision_critic.py "$BASELINES" "$out" "$split" > "$out/${split}_against_old_training.md" &
 done
